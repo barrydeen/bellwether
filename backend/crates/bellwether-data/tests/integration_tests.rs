@@ -321,3 +321,62 @@ async fn test_live_googl_end_to_end() {
     }
     assert!(news.len() >= 5, "Expected >=5 news/8-K items for GOOGL");
 }
+
+#[tokio::test]
+async fn test_live_visa_multiclass_shares_end_to_end() {
+    // Regression test for Visa (V, CIK 0001403161): multi-class share counts are dimensional in XBRL
+    // and omitted from SEC companyfacts, so DataClient must backfill shares via MarketCap/EntityPublicFloat.
+    let client = DataClient::new(None).expect("DataClient init");
+    let full = client
+        .fetch_full_bundle("V")
+        .await
+        .expect("fetch_full_bundle V should succeed");
+
+    println!(
+        "V Overview: {} ({}), price=${:.2}, mcap=${:.1}B, shares={:.2}B, P/E={:?}, EV/EBITDA={:?}",
+        full.overview.company_name,
+        full.overview.cik,
+        full.overview.quote.price,
+        full.overview.market_cap.unwrap_or(0.0) / 1e9,
+        full.overview.shares_outstanding.unwrap_or(0.0) / 1e9,
+        full.overview.pe_ratio,
+        full.overview.ev_to_ebitda,
+    );
+
+    assert_eq!(full.overview.cik, "0001403161");
+    assert!(full.overview.company_name.to_lowercase().contains("visa"));
+    let shares_b = full.overview.shares_outstanding.expect("V shares") / 1e9;
+    assert!(
+        shares_b > 1.2 && shares_b < 2.8,
+        "Expected Visa shares ~1.8B, got {shares_b:.2}B"
+    );
+
+    let latest_fy = full.financials.annual.last().expect("V annual");
+    let rev_b = latest_fy.revenue.expect("V revenue") / 1e9;
+    let ni_b = latest_fy.net_income.expect("V net income") / 1e9;
+    let fcf_b = latest_fy.free_cash_flow.expect("V FCF") / 1e9;
+    println!(
+        "  V FY{}: rev=${:.2}B, ni=${:.2}B, fcf=${:.2}B, eq=${:.2}B, DCF Bear=${:.2} / Base=${:.2} / Bull=${:.2}",
+        latest_fy.fiscal_year,
+        rev_b,
+        ni_b,
+        fcf_b,
+        latest_fy.stockholders_equity.unwrap_or(0.0) / 1e9,
+        full.valuation.bear_case.intrinsic_value_per_share,
+        full.valuation.base_case.intrinsic_value_per_share,
+        full.valuation.bull_case.intrinsic_value_per_share,
+    );
+
+    assert!(rev_b > 35.0, "Visa revenue should exceed $35B, got {rev_b:.2}B");
+    assert!(ni_b > 18.0, "Visa net income should exceed $18B, got {ni_b:.2}B");
+    assert!(fcf_b > 15.0, "Visa FCF should exceed $15B, got {fcf_b:.2}B");
+    assert!(full.valuation.bear_case.intrinsic_value_per_share > 0.0);
+    assert!(
+        full.valuation.bull_case.intrinsic_value_per_share
+            > full.valuation.base_case.intrinsic_value_per_share
+    );
+    assert!(
+        full.valuation.base_case.intrinsic_value_per_share
+            > full.valuation.bear_case.intrinsic_value_per_share
+    );
+}

@@ -255,7 +255,7 @@ pub fn derive_scenario_assumptions(
         recent_fcf_margins.push(inputs.base_fcf / inputs.base_revenue);
     }
     let normalized_fcf_margin = if let Some(med) = median(&recent_fcf_margins) {
-        med.clamp(0.05, 0.40)
+        med.clamp(0.05, 0.55)
     } else {
         // Fallback from operating margin * 0.7 if company is in a temporary CapEx spike
         let op_m = bundle
@@ -263,7 +263,7 @@ pub fn derive_scenario_assumptions(
             .last()
             .and_then(|r| r.operating_margin)
             .unwrap_or(0.18);
-        (op_m * 0.70).clamp(0.06, 0.35)
+        (op_m * 0.70).clamp(0.06, 0.45)
     };
 
     // Derive sensible WACC (8.5% - 10.0%) based on market cap & leverage
@@ -296,7 +296,7 @@ pub fn derive_scenario_assumptions(
             .iter()
             .map(|&g| round4((g + 0.03).clamp(0.03, 0.30)))
             .collect(),
-        target_fcf_margin: round4((normalized_fcf_margin + 0.025).clamp(0.06, 0.48)),
+        target_fcf_margin: round4((normalized_fcf_margin + 0.025).clamp(0.06, 0.60)),
         wacc: round4((base_wacc - 0.005).clamp(0.075, 0.11)),
         terminal_growth: 0.03,
         projection_years: years,
@@ -308,7 +308,7 @@ pub fn derive_scenario_assumptions(
             .iter()
             .map(|&g| round4((g - 0.035).clamp(0.01, 0.20)))
             .collect(),
-        target_fcf_margin: round4((normalized_fcf_margin - 0.03).clamp(0.03, 0.40)),
+        target_fcf_margin: round4((normalized_fcf_margin - 0.03).clamp(0.03, 0.52)),
         wacc: round4((base_wacc + 0.010).clamp(0.08, 0.13)),
         terminal_growth: 0.02,
         projection_years: years,

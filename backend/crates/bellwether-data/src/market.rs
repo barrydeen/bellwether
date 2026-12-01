@@ -118,6 +118,57 @@ impl MarketClient {
         self.fetch_stooq(sym).await
     }
 
+    /// Lightweight fallback to fetch total market capitalization from Nasdaq's public summary API
+    /// (works for both NYSE & NASDAQ equities). Used only when SEC EDGAR `companyfacts` omits
+    /// dimensional multi-class share counts (e.g., Visa `V`).
+    pub async fn fetch_market_cap_fallback(&self, ticker: &str) -> Result<Option<f64>> {
+        let sym = ticker.trim().to_uppercase();
+        if sym.is_empty() {
+            return Ok(None);
+        }
+        let url = format!(
+            "https://api.nasdaq.com/api/quote/{sym}/summary?assetclass=stocks"
+        );
+        let started = Instant::now();
+        let resp = self
+            .http
+            .get(&url)
+            .timeout(NASDAQ_TIMEOUT)
+            .header(reqwest::header::USER_AGENT, NASDAQ_USER_AGENT)
+            .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
+            .header("Origin", "https://www.nasdaq.com")
+            .header("Referer", "https://www.nasdaq.com/")
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            warn!(
+                ticker = %sym,
+                status = %resp.status(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Nasdaq summary MarketCap fallback returned non-200"
+            );
+            return Ok(None);
+        }
+
+        let v: serde_json::Value = resp.json().await?;
+        let mc = v
+            .pointer("/data/summaryData/MarketCap/value")
+            .and_then(|x| x.as_str())
+            .and_then(|s| parse_dollar_f64(Some(s)))
+            .filter(|&val| val > 0.0);
+
+        if let Some(val) = mc {
+            info!(
+                ticker = %sym,
+                market_cap = val,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Fetched MarketCap fallback from Nasdaq summary API"
+            );
+        }
+        Ok(mc)
+    }
+
     async fn fetch_yahoo(&self, ticker: &str) -> Result<MarketHistory> {
         let yahoo_sym = ticker.replace('.', "-");
         let (daily_json, weekly_json) = tokio::try_join!(

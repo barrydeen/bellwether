@@ -14,8 +14,9 @@ use tracing::{info, warn};
 
 pub use error::{DataError, Result};
 pub use financials::{
-    build_financials_bundle, compute_growth_metrics, compute_period_ratios, compute_single_ratio,
-    CagrSet, FinancialPeriod, FinancialRatios, FinancialsBundle, GrowthMetrics,
+    backfill_shares_and_recompute_ratios, build_financials_bundle, compute_growth_metrics,
+    compute_period_ratios, compute_single_ratio, extract_latest_public_float, CagrSet,
+    FinancialPeriod, FinancialRatios, FinancialsBundle, GrowthMetrics,
 };
 pub use market::{MarketClient, MarketHistory, MarketQuote, PricePoint};
 pub use news::{NewsClient, RawNewsItem};
@@ -167,7 +168,7 @@ impl DataClient {
         let mut all_prices = market_hist.weekly_5y.clone();
         all_prices.extend(market_hist.daily_1y.iter().cloned());
 
-        let financials = build_financials_bundle(
+        let mut financials = build_financials_bundle(
             &entry.ticker,
             &entry.cik,
             &meta.company_name,
@@ -175,6 +176,16 @@ impl DataClient {
             &all_prices,
             Some(market_hist.quote.price),
         );
+
+        // Multi-class filers (e.g. Visa `V`) report shares dimensionally, which SEC companyfacts omits.
+        // Backfill total shares from Nasdaq MarketCap / current_price (or SEC EntityPublicFloat) only when missing.
+        self.ensure_shares_populated(
+            &mut financials,
+            &company_facts,
+            &all_prices,
+            Some(market_hist.quote.price),
+        )
+        .await;
 
         let valuation = compute_valuation_summary(&financials, &market_hist.quote)?;
         let overview = assemble_overview(meta, recent_filings, market_hist, &financials);
@@ -184,6 +195,60 @@ impl DataClient {
             financials,
             valuation,
         })
+    }
+
+    async fn ensure_shares_populated(
+        &self,
+        financials: &mut FinancialsBundle,
+        company_facts: &serde_json::Value,
+        historical_prices: &[PricePoint],
+        current_price: Option<f64>,
+    ) {
+        let has_shares = financials
+            .ttm
+            .as_ref()
+            .and_then(|t| t.shares_outstanding)
+            .filter(|&s| s > 0.0)
+            .or_else(|| {
+                financials
+                    .annual
+                    .last()
+                    .and_then(|a| a.shares_outstanding)
+                    .filter(|&s| s > 0.0)
+            })
+            .is_some();
+
+        if has_shares {
+            return;
+        }
+
+        let Some(price) = current_price.filter(|&p| p > 0.0) else {
+            return;
+        };
+
+        let fallback_mc = match self.market.fetch_market_cap_fallback(&financials.ticker).await {
+            Ok(Some(mc)) => Some(("nasdaq_market_cap", mc)),
+            _ => extract_latest_public_float(company_facts).map(|pf| ("sec_public_float", pf)),
+        };
+
+        if let Some((source, mc)) = fallback_mc {
+            let implied_shares = mc / price;
+            if implied_shares.is_finite() && implied_shares > 0.0 {
+                info!(
+                    ticker = %financials.ticker,
+                    implied_shares,
+                    market_cap = mc,
+                    source,
+                    "Backfilled missing XBRL shares_outstanding for multi-class filer"
+                );
+                backfill_shares_and_recompute_ratios(
+                    financials,
+                    implied_shares,
+                    historical_prices,
+                    current_price,
+                );
+            }
+        }
     }
 
     pub async fn fetch_stock_overview(&self, ticker: &str) -> Result<StockOverview> {
@@ -207,14 +272,17 @@ impl DataClient {
             Err(_) => (Vec::new(), None),
         };
 
-        Ok(build_financials_bundle(
+        let mut financials = build_financials_bundle(
             &entry.ticker,
             &entry.cik,
             &entry.company_name,
             &company_facts,
             &prices,
             current_price,
-        ))
+        );
+        self.ensure_shares_populated(&mut financials, &company_facts, &prices, current_price)
+            .await;
+        Ok(financials)
     }
 
     pub async fn compute_valuation(&self, ticker: &str) -> Result<ValuationSummary> {

@@ -167,6 +167,69 @@ pub fn build_financials_bundle(
     }
 }
 
+/// Extracts the most recent `dei:EntityPublicFloat` (USD) from SEC XBRL `companyfacts` as a last-resort
+/// market-value floor when both XBRL share counts and external market-cap quotes are unavailable.
+pub fn extract_latest_public_float(facts_root: &serde_json::Value) -> Option<f64> {
+    let items = facts_root
+        .pointer("/facts/dei/EntityPublicFloat/units/USD")
+        .and_then(|v| v.as_array())?;
+    items
+        .iter()
+        .filter_map(|x| {
+            let end = x.get("end").and_then(|e| e.as_str())?;
+            let val = x.get("val").and_then(|v| v.as_f64()).filter(|&v| v > 0.0)?;
+            Some((end, val))
+        })
+        .max_by(|a, b| a.0.cmp(b.0))
+        .map(|(_, val)| val)
+}
+
+/// Backfills missing `shares_outstanding` (and derived `eps_diluted`) for multi-class filers
+/// whose SEC EDGAR `companyfacts` omits dimensional share counts (e.g., Visa `V`), and recomputes
+/// ratios and EPS growth metrics cleanly.
+pub fn backfill_shares_and_recompute_ratios(
+    bundle: &mut FinancialsBundle,
+    fallback_shares: f64,
+    historical_prices: &[PricePoint],
+    current_price: Option<f64>,
+) {
+    if !fallback_shares.is_finite() || fallback_shares <= 0.0 {
+        return;
+    }
+    let fill = |p: &mut FinancialPeriod| {
+        if p.shares_outstanding.unwrap_or(0.0) <= 0.0 {
+            p.shares_outstanding = Some(fallback_shares);
+        }
+        if p.eps_diluted.is_none() {
+            if let (Some(ni), Some(sh)) = (p.net_income, p.shares_outstanding) {
+                if sh > 0.0 {
+                    p.eps_diluted = Some(ni / sh);
+                }
+            }
+        }
+    };
+
+    for p in &mut bundle.annual {
+        fill(p);
+    }
+    for p in &mut bundle.quarterly {
+        fill(p);
+    }
+    if let Some(t) = bundle.ttm.as_mut() {
+        fill(t);
+    }
+
+    bundle.annual_ratios =
+        compute_period_ratios(&bundle.annual, true, historical_prices, current_price);
+    bundle.quarterly_ratios =
+        compute_period_ratios(&bundle.quarterly, false, historical_prices, current_price);
+    bundle.ttm_ratios = bundle.ttm.as_ref().map(|t| {
+        let prev_ref = bundle.annual.last().filter(|a| a.period_end < t.period_end);
+        compute_single_ratio(t, prev_ref, true, current_price)
+    });
+    bundle.growth = compute_growth_metrics(&bundle.annual);
+}
+
 /// Extracts up to 10 annual (`FY`) and 16 quarterly (`Q1`-`Q4`) normalized periods from SEC XBRL JSON.
 pub fn extract_periods_from_company_facts(
     facts_root: &serde_json::Value,
@@ -552,8 +615,14 @@ fn assemble_period(
     };
 
     let total_assets = lookup_instant(bs.assets, end_date);
-    let stockholders_equity = lookup_instant(bs.equity, end_date);
-    let total_liabilities = lookup_instant(bs.liabilities, end_date).or_else(|| {
+    let raw_liabilities = lookup_instant(bs.liabilities, end_date);
+    let stockholders_equity = lookup_instant(bs.equity, end_date).or_else(|| {
+        match (total_assets, raw_liabilities) {
+            (Some(a), Some(l)) => Some(a - l),
+            _ => None,
+        }
+    });
+    let total_liabilities = raw_liabilities.or_else(|| {
         match (total_assets, stockholders_equity) {
             (Some(a), Some(e)) => Some(a - e),
             _ => None,
@@ -562,15 +631,19 @@ fn assemble_period(
     let current_assets = lookup_instant(bs.curr_assets, end_date);
     let current_liabilities = lookup_instant(bs.curr_liab, end_date);
 
-    // Prefer total common shares, but guard against dual-class companies where CommonStockSharesOutstanding
-    // might reflect only one class (<50% of diluted weighted average shares).
+    // Prefer total common shares, guard against dual-class partial counts (<50% of diluted shares),
+    // and fall back to net_income / eps_diluted when share tags are omitted.
     let instant_shares = lookup_instant(bs.common_shares, end_date);
+    let eps_implied_shares = match (net_income, eps_diluted) {
+        (Some(ni), Some(eps)) if eps.abs() > 1e-4 && (ni * eps) > 0.0 => Some((ni / eps).abs()),
+        _ => None,
+    };
     let shares_outstanding = match (diluted_shares, instant_shares) {
         (Some(d), Some(i)) if d > 0.0 && i < d * 0.5 => Some(d),
         (Some(d), None) if d > 0.0 => Some(d),
         (_, Some(i)) if i > 0.0 => Some(i),
         (Some(d), _) if d > 0.0 => Some(d),
-        _ => None,
+        _ => eps_implied_shares.filter(|&s| s > 0.0),
     };
 
     FinancialPeriod {
