@@ -15,8 +15,8 @@
 
   let ticker = $state('');
   let category = $state<WatchlistCategory>('watchlist');
-  let sharesOwned = $state('');
-  let avgCost = $state('');
+  let sharesOwned = $state<string | number | null>('');
+  let avgCost = $state<string | number | null>('');
   let notes = $state('');
   let saving = $state(false);
   let error = $state<string | null>(null);
@@ -25,15 +25,30 @@
   let searching = $state(false);
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function parseOptionalNumber(raw: string | number | null | undefined): number | null {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+    const trimmed = String(raw).trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
   $effect(() => {
     if (open) {
       error = null;
+      saving = false;
+      searching = false;
       searchResults = [];
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
       if (editItem) {
         ticker = editItem.ticker;
         category = editItem.category;
-        sharesOwned = editItem.shares_owned != null ? String(editItem.shares_owned) : '';
-        avgCost = editItem.avg_cost != null ? String(editItem.avg_cost) : '';
+        sharesOwned = editItem.shares_owned != null ? editItem.shares_owned : '';
+        avgCost = editItem.avg_cost != null ? editItem.avg_cost : '';
         notes = editItem.notes ?? '';
       } else {
         ticker = prefillTicker.toUpperCase();
@@ -51,6 +66,7 @@
     if (debounceTimer) clearTimeout(debounceTimer);
     if (!q) {
       searchResults = [];
+      searching = false;
       return;
     }
     searching = true;
@@ -67,16 +83,20 @@
 
   async function handleSubmit(e: Event) {
     e.preventDefault();
-    const cleanTicker = ticker.trim().toUpperCase();
+    if (saving) return;
+
+    const cleanTicker = String(ticker ?? '').trim().toUpperCase();
     if (!cleanTicker) {
       error = 'Please enter a valid US ticker symbol.';
       return;
     }
+
+    const parsedShares = parseOptionalNumber(sharesOwned);
+    const parsedCost = parseOptionalNumber(avgCost);
+    const cleanNotes = String(notes ?? '').trim() || null;
+
     saving = true;
     error = null;
-
-    const parsedShares = sharesOwned.trim() ? Number(sharesOwned) : null;
-    const parsedCost = avgCost.trim() ? Number(avgCost) : null;
 
     try {
       let saved: WatchlistItem;
@@ -85,7 +105,7 @@
           category,
           shares_owned: parsedShares,
           avg_cost: parsedCost,
-          notes: notes.trim() || null,
+          notes: cleanNotes,
         });
       } else {
         saved = await api.addWatchlist({
@@ -93,7 +113,7 @@
           category,
           shares_owned: parsedShares,
           avg_cost: parsedCost,
-          notes: notes.trim() || null,
+          notes: cleanNotes,
         });
       }
       onSaved(saved);
