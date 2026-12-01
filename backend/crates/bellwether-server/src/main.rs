@@ -15,8 +15,8 @@ use axum::http::Method;
 use bellwether_data::DataClient;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use tower_http::trace::TraceLayer;
-use tracing::info;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnFailure, DefaultOnRequest, DefaultOnResponse, TraceLayer};
+use tracing::{info, Level};
 use tracing_subscriber::EnvFilter;
 
 use crate::db::{Database, EnvDefaults};
@@ -64,9 +64,13 @@ async fn main() -> Result<()> {
         ])
         .allow_headers(Any);
 
-    let mut app = api::router(app_state)
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
+    let trace_layer = TraceLayer::new_for_http()
+        .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
+        .on_request(DefaultOnRequest::new().level(Level::INFO))
+        .on_response(DefaultOnResponse::new().level(Level::INFO))
+        .on_failure(DefaultOnFailure::new().level(Level::ERROR));
+
+    let mut app = api::router(app_state).layer(cors).layer(trace_layer);
 
     if let Some(dir) = static_dir {
         let dir_path = PathBuf::from(&dir);

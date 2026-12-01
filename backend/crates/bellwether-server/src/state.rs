@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bellwether_data::DataClient;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::warn;
 
 use crate::db::Database;
@@ -15,6 +15,9 @@ pub struct AppState {
     pub llm: LlmClient,
     pub data_client: DataClient,
     pub job_channels: Arc<RwLock<HashMap<String, broadcast::Sender<ResearchJob>>>>,
+    /// Per-ticker mutex used to coalesce concurrent SEC/market bundle fetches (singleflight)
+    /// so simultaneous `/overview`, `/financials`, and `/valuation` requests only hit SEC once.
+    ticker_fetch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -24,7 +27,16 @@ impl AppState {
             llm,
             data_client,
             job_channels: Arc::new(RwLock::new(HashMap::new())),
+            ticker_fetch_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub async fn ticker_fetch_lock(&self, ticker: &str) -> Arc<Mutex<()>> {
+        let key = ticker.trim().to_uppercase();
+        let mut map = self.ticker_fetch_locks.lock().await;
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub async fn create_job_channel(&self, job_id: &str) -> broadcast::Sender<ResearchJob> {

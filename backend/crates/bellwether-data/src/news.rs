@@ -1,11 +1,12 @@
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::Result;
 use crate::sec::{decode_html_entities, strip_html_to_text, truncate_on_char_boundary, SecFiling};
@@ -13,6 +14,7 @@ use crate::sec::{decode_html_entities, strip_html_to_text, truncate_on_char_boun
 const RSS_USER_AGENT: &str = "BellwetherResearch/0.1";
 const NASDAQ_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+const NEWS_FEED_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RawNewsItem {
@@ -41,6 +43,7 @@ impl NewsClient {
         company_name: Option<&str>,
         recent_filings: &[SecFiling],
     ) -> Result<Vec<RawNewsItem>> {
+        let started = Instant::now();
         let sym = ticker.trim().to_uppercase();
         let clean_company = company_name
             .map(simplify_company_name)
@@ -116,6 +119,12 @@ impl NewsClient {
         }
 
         let deduped = deduplicate_and_sort(combined, 40);
+        info!(
+            ticker = %sym,
+            items = deduped.len(),
+            elapsed_ms = started.elapsed().as_millis(),
+            "Fetched and deduplicated public news + SEC 8-K feed"
+        );
         Ok(deduped)
     }
 
@@ -137,6 +146,7 @@ impl NewsClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(NEWS_FEED_TIMEOUT)
             .header(reqwest::header::USER_AGENT, RSS_USER_AGENT)
             .header(reqwest::header::ACCEPT, "application/rss+xml, application/xml, text/xml")
             .send()
@@ -164,6 +174,7 @@ impl NewsClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(NEWS_FEED_TIMEOUT)
             .header(reqwest::header::USER_AGENT, RSS_USER_AGENT)
             .header(reqwest::header::ACCEPT, "application/rss+xml, application/xml, text/xml")
             .send()
@@ -191,6 +202,7 @@ impl NewsClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(NEWS_FEED_TIMEOUT)
             .header(reqwest::header::USER_AGENT, NASDAQ_USER_AGENT)
             .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
             .header("Origin", "https://www.nasdaq.com")

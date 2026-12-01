@@ -5,11 +5,12 @@ pub mod news;
 pub mod sec;
 pub mod valuation;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
 
 pub use error::{DataError, Result};
 pub use financials::{
@@ -79,8 +80,11 @@ pub struct DataClient {
 impl DataClient {
     pub fn new(sec_user_agent: Option<String>) -> Result<Self> {
         let http = Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(25))
+            .pool_idle_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(20))
             .gzip(true)
             .build()?;
 
@@ -106,6 +110,48 @@ impl DataClient {
     /// Fetches SEC submissions, XBRL companyfacts, and market price history once in parallel
     /// and returns `(overview, financials, valuation)` together.
     pub async fn fetch_full_bundle(&self, ticker: &str) -> Result<FullStockData> {
+        let started = Instant::now();
+        let norm = ticker.trim().to_uppercase();
+        info!(ticker = %norm, "Starting full SEC EDGAR + market data bundle fetch");
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(35),
+            self.fetch_full_bundle_inner(&norm),
+        )
+        .await
+        .map_err(|_| {
+            warn!(
+                ticker = %norm,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Full SEC + market bundle fetch timed out after 35s"
+            );
+            DataError::Upstream(format!(
+                "Timed out after 35s fetching SEC EDGAR & market data for {norm}"
+            ))
+        })?;
+
+        match &res {
+            Ok(full) => info!(
+                ticker = %full.overview.ticker,
+                cik = %full.overview.cik,
+                price = full.overview.quote.price,
+                annual_periods = full.financials.annual.len(),
+                quarterly_periods = full.financials.quarterly.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Completed full SEC EDGAR + market data bundle fetch"
+            ),
+            Err(e) => warn!(
+                ticker = %norm,
+                elapsed_ms = started.elapsed().as_millis(),
+                error = %e,
+                "Full SEC EDGAR + market data bundle fetch failed"
+            ),
+        }
+
+        res
+    }
+
+    async fn fetch_full_bundle_inner(&self, ticker: &str) -> Result<FullStockData> {
         let entry = self.sec.resolve_ticker(ticker).await?;
 
         let (sub_res, facts_res, mkt_res) = tokio::join!(
@@ -206,11 +252,37 @@ impl DataClient {
     }
 
     pub async fn fetch_filing_excerpts(&self, ticker: &str) -> Result<FilingExcerpts> {
-        let entry = self.sec.resolve_ticker(ticker).await?;
-        let (_, filings) = self.sec.fetch_submissions(&entry.ticker, &entry.cik).await?;
-        self.sec
-            .fetch_filing_excerpts(&entry.ticker, &entry.cik, &filings)
-            .await
+        let started = Instant::now();
+        let norm = ticker.trim().to_uppercase();
+        info!(ticker = %norm, "Fetching SEC 10-K/10-Q filing excerpts");
+        let res = tokio::time::timeout(Duration::from_secs(45), async {
+            let entry = self.sec.resolve_ticker(&norm).await?;
+            let (_, filings) = self.sec.fetch_submissions(&entry.ticker, &entry.cik).await?;
+            self.sec
+                .fetch_filing_excerpts(&entry.ticker, &entry.cik, &filings)
+                .await
+        })
+        .await
+        .map_err(|_| {
+            warn!(
+                ticker = %norm,
+                elapsed_ms = started.elapsed().as_millis(),
+                "SEC filing excerpts fetch timed out after 45s"
+            );
+            DataError::Upstream(format!(
+                "Timed out after 45s fetching SEC filing excerpts for {norm}"
+            ))
+        })?;
+        if let Ok(ref ex) = res {
+            info!(
+                ticker = %ex.ticker,
+                has_10k = ex.latest_10k.is_some(),
+                has_10q = ex.latest_10q.is_some(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Completed SEC filing excerpts extraction"
+            );
+        }
+        res
     }
 
     pub async fn fetch_raw_news(

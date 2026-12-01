@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -11,16 +11,17 @@ use bellwether_data::{
     CustomDcfResponse, DcfAssumptions, FinancialsBundle, StockOverview, TickerEntry,
     ValuationSummary,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tracing::warn;
+use tracing::{error, info, warn};
 
 use crate::agents::{
-    cache_full_bundle, fetch_or_load_full_bundle, launch_research_job, refresh_and_analyze_news,
+    fetch_full_bundle_coalesced, fetch_or_load_full_bundle, force_refresh_full_bundle,
+    is_snapshot_fresh, launch_research_job, refresh_and_analyze_news,
 };
 use crate::models::{
     CreateWatchlistRequest, DeleteWatchlistResponse, DiscoverModelsRequest,
@@ -30,7 +31,7 @@ use crate::models::{
 };
 use crate::state::AppState;
 
-const SNAPSHOT_TTL_SECS: i64 = 6 * 3600;
+const WATCHLIST_FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -121,6 +122,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if self.status.is_server_error() {
+            error!(status = %self.status, error = %self.message, "API request failed");
+        } else {
+            warn!(status = %self.status, error = %self.message, "API request rejected");
+        }
         (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }
@@ -235,8 +241,12 @@ async fn add_watchlist(
     let mut change_pct = None;
     let mut market_cap = None;
 
-    // Best-effort resolve from SEC + fetch initial market/SEC bundle so watchlist shows live stats immediately
-    match state.data_client.fetch_full_bundle(&ticker).await {
+    let started = Instant::now();
+    info!(ticker = %ticker, "Adding ticker to watchlist");
+
+    // Best-effort resolve from SEC + fetch initial market/SEC bundle (coalesced & bounded to 20s)
+    // so watchlist shows live stats immediately without ever hanging the modal.
+    match fetch_full_bundle_coalesced(&state, &ticker, false, WATCHLIST_FETCH_TIMEOUT).await {
         Ok(full) => {
             if company_name.is_empty() {
                 company_name = full.overview.company_name.clone();
@@ -250,11 +260,20 @@ async fn add_watchlist(
             price = Some(full.overview.quote.price);
             change_pct = full.overview.quote.change_pct;
             market_cap = full.overview.market_cap;
-            cache_full_bundle(&state, &full).await;
         }
         Err(err) => {
-            warn!(ticker = %ticker, error = %err, "Full bundle fetch failed during watchlist add; trying ticker resolve");
-            if let Ok(entry) = state.data_client.resolve_ticker(&ticker).await {
+            warn!(
+                ticker = %ticker,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %err,
+                "Full bundle fetch failed/timed out during watchlist add; trying fast SEC ticker resolve"
+            );
+            if let Ok(Ok(entry)) = tokio::time::timeout(
+                Duration::from_secs(5),
+                state.data_client.resolve_ticker(&ticker),
+            )
+            .await
+            {
                 if company_name.is_empty() {
                     company_name = entry.company_name;
                 }
@@ -286,6 +305,13 @@ async fn add_watchlist(
             market_cap,
         )
         .await?;
+
+    info!(
+        ticker = %ticker,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        price = ?item.cached_price,
+        "Saved ticker to watchlist"
+    );
 
     Ok(Json(item))
 }
@@ -364,8 +390,7 @@ async fn refresh_stock(
     Path(ticker): Path<String>,
 ) -> Result<Json<RefreshStockResponse>, ApiError> {
     let ticker_upper = ticker.trim().to_uppercase();
-    let full = state.data_client.fetch_full_bundle(&ticker_upper).await?;
-    cache_full_bundle(&state, &full).await;
+    let full = force_refresh_full_bundle(&state, &ticker_upper).await?;
 
     Ok(Json(RefreshStockResponse {
         ticker: full.overview.ticker.clone(),
@@ -639,10 +664,4 @@ async fn get_news_feed(
     };
 
     Ok(Json(NewsFeedResponse { articles, digests }))
-}
-
-fn is_snapshot_fresh(updated_at: &str) -> bool {
-    DateTime::parse_from_rfc3339(updated_at)
-        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() < SNAPSHOT_TTL_SECS)
-        .unwrap_or(false)
 }

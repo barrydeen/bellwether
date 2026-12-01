@@ -6,11 +6,14 @@ use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
-use tracing::debug;
+use tracing::{info, warn};
 
 use crate::error::{DataError, Result};
 
 pub const DEFAULT_SEC_USER_AGENT: &str = "BellwetherResearch/0.1 (research@bellwether.local)";
+const MAX_FILING_HTML_BYTES: usize = 12 * 1024 * 1024; // 12 MB cap for huge 10-K/10-Q filings
+const SEC_JSON_TIMEOUT: Duration = Duration::from_secs(18);
+const SEC_FILING_TIMEOUT: Duration = Duration::from_secs(22);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TickerEntry {
@@ -103,6 +106,7 @@ pub struct SecClient {
     user_agent: Arc<RwLock<String>>,
     limiter: Arc<SecRateLimiter>,
     ticker_cache: Arc<RwLock<Option<TickerCache>>>,
+    ticker_refresh_lock: Arc<Mutex<()>>,
 }
 
 impl SecClient {
@@ -116,6 +120,7 @@ impl SecClient {
             // ~6.9 req/sec max (<= 8 req/sec requirement)
             limiter: Arc::new(SecRateLimiter::new(Duration::from_millis(145))),
             ticker_cache: Arc::new(RwLock::new(None)),
+            ticker_refresh_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -131,35 +136,109 @@ impl SecClient {
     }
 
     async fn get_text(&self, url: &str) -> Result<String> {
-        self.limiter.acquire().await;
-        let ua = self.user_agent().await;
-        debug!(url = %url, "Fetching SEC EDGAR resource");
-        let resp = self
-            .http
-            .get(url)
-            .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::ACCEPT, "application/json, text/html, */*")
-            .send()
-            .await?;
+        self.get_text_with_limits(url, SEC_JSON_TIMEOUT, None).await
+    }
 
-        let status = resp.status();
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(DataError::RateLimited(format!(
-                "SEC EDGAR returned 429 for {url}"
-            )));
+    async fn get_text_with_limits(
+        &self,
+        url: &str,
+        req_timeout: Duration,
+        max_bytes: Option<usize>,
+    ) -> Result<String> {
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            self.limiter.acquire().await;
+            let ua = self.user_agent().await;
+            let started = Instant::now();
+
+            let send_res = self
+                .http
+                .get(url)
+                .timeout(req_timeout)
+                .header(reqwest::header::USER_AGENT, ua)
+                .header(reqwest::header::ACCEPT, "application/json, text/html, */*")
+                .send()
+                .await;
+
+            let mut resp = match send_res {
+                Ok(r) => r,
+                Err(e) => {
+                    let elapsed_ms = started.elapsed().as_millis();
+                    if attempt == 1 && (e.is_connect() || e.is_request() || e.is_timeout()) {
+                        warn!(
+                            url = %url,
+                            elapsed_ms,
+                            error = %e,
+                            "Transient SEC EDGAR error; retrying once"
+                        );
+                        continue;
+                    }
+                    warn!(url = %url, elapsed_ms, error = %e, "SEC EDGAR request failed");
+                    return Err(DataError::Http(e));
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                warn!(url = %url, status = %status, elapsed_ms = started.elapsed().as_millis(), "SEC EDGAR rate limited");
+                return Err(DataError::RateLimited(format!(
+                    "SEC EDGAR returned 429 for {url}"
+                )));
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                warn!(url = %url, status = %status, elapsed_ms = started.elapsed().as_millis(), "SEC EDGAR resource not found");
+                return Err(DataError::NotFound(format!("SEC resource not found: {url}")));
+            }
+            if !status.is_success() {
+                warn!(url = %url, status = %status, elapsed_ms = started.elapsed().as_millis(), "SEC EDGAR upstream error");
+                return Err(DataError::Upstream(format!(
+                    "SEC EDGAR returned HTTP {status} for {url}"
+                )));
+            }
+
+            let body = if let Some(cap) = max_bytes {
+                let mut buf = Vec::with_capacity(cap.min(512 * 1024));
+                while let Some(chunk) = resp.chunk().await? {
+                    let remaining = cap.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    if chunk.len() <= remaining {
+                        buf.extend_from_slice(&chunk);
+                    } else {
+                        buf.extend_from_slice(&chunk[..remaining]);
+                        break;
+                    }
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            } else {
+                resp.text().await?
+            };
+
+            info!(
+                url = %url,
+                status = %status.as_u16(),
+                bytes = body.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Fetched SEC EDGAR resource"
+            );
+            return Ok(body);
         }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(DataError::NotFound(format!("SEC resource not found: {url}")));
-        }
-        if !status.is_success() {
-            return Err(DataError::Upstream(format!(
-                "SEC EDGAR returned HTTP {status} for {url}"
-            )));
-        }
-        Ok(resp.text().await?)
     }
 
     async fn ensure_ticker_cache(&self) -> Result<()> {
+        {
+            let guard = self.ticker_cache.read().await;
+            if let Some(cache) = guard.as_ref() {
+                if cache.fetched_at.elapsed() < Duration::from_secs(60 * 60 * 24) {
+                    return Ok(());
+                }
+            }
+        }
+
+        // Serialize cold-start / expired cache refreshes to prevent duplicate downloads
+        let _refresh_guard = self.ticker_refresh_lock.lock().await;
         {
             let guard = self.ticker_cache.read().await;
             if let Some(cache) = guard.as_ref() {
@@ -487,82 +566,100 @@ impl SecClient {
         filing: &SecFiling,
         is_annual: bool,
     ) -> Result<FilingExcerpt> {
-        let html = self.get_text(&filing.document_url).await?;
-        let plain = strip_html_to_text(&html);
+        let html = self
+            .get_text_with_limits(
+                &filing.document_url,
+                SEC_FILING_TIMEOUT,
+                Some(MAX_FILING_HTML_BYTES),
+            )
+            .await?;
 
-        if is_annual {
-            let business = extract_section(
-                &plain,
-                r"(?i)\bITEM\s+1\s*[\.\:\-\u{2013}\u{2014}]\s*BUSINESS\b",
-                r"(?i)\bITEM\s+1A\s*[\.\:\-\u{2013}\u{2014}]?\s*RISK\s+FACTORS\b",
-                5_500,
-            );
-            let risk_factors = extract_section(
-                &plain,
-                r"(?i)\bITEM\s+1A\s*[\.\:\-\u{2013}\u{2014}]?\s*RISK\s+FACTORS\b",
-                r"(?i)\bITEM\s+1[BC]\s*[\.\:\-\u{2013}\u{2014}]|\bITEM\s+2\s*[\.\:\-\u{2013}\u{2014}]?\s*PROPERTIES\b",
-                5_500,
-            );
-            let mda = extract_section(
-                &plain,
-                r"(?i)\bITEM\s+7\s*[\.\:\-\u{2013}\u{2014}]\s*MANAGEMENT['\u{2019}]?S\s+DISCUSSION",
-                r"(?i)\bITEM\s+7A\s*[\.\:\-\u{2013}\u{2014}]|\bITEM\s+8\s*[\.\:\-\u{2013}\u{2014}]?\s*FINANCIAL\s+STATEMENTS\b",
-                6_500,
-            );
+        let filing_cloned = filing.clone();
+        tokio::task::spawn_blocking(move || extract_filing_excerpt_sync(&filing_cloned, &html, is_annual))
+            .await
+            .map_err(|e| DataError::Parse(format!("Filing extraction task failed: {e}")))
+    }
+}
 
-            let full_excerpt = assemble_excerpt(
-                &filing.form,
-                &filing.filing_date,
-                business.as_deref(),
-                risk_factors.as_deref(),
-                mda.as_deref(),
-                &plain,
-                18_000,
-            );
+fn extract_filing_excerpt_sync(
+    filing: &SecFiling,
+    html: &str,
+    is_annual: bool,
+) -> FilingExcerpt {
+    let plain = strip_html_to_text(html);
 
-            Ok(FilingExcerpt {
-                form: filing.form.clone(),
-                filing_date: filing.filing_date.clone(),
-                report_date: filing.report_date.clone(),
-                document_url: filing.document_url.clone(),
-                business,
-                risk_factors,
-                mda,
-                full_excerpt,
-            })
-        } else {
-            let mda = extract_section(
-                &plain,
-                r"(?i)\bITEM\s+2\s*[\.\:\-\u{2013}\u{2014}]\s*MANAGEMENT['\u{2019}]?S\s+DISCUSSION",
-                r"(?i)\bITEM\s+3\s*[\.\:\-\u{2013}\u{2014}]?\s*QUANTITATIVE|\bITEM\s+4\s*[\.\:\-\u{2013}\u{2014}]?\s*CONTROLS",
-                5_000,
-            );
-            let risk_factors = extract_section(
-                &plain,
-                r"(?i)\bITEM\s+1A\s*[\.\:\-\u{2013}\u{2014}]?\s*RISK\s+FACTORS\b",
-                r"(?i)\bITEM\s+2\s*[\.\:\-\u{2013}\u{2014}]?\s*UNREGISTERED|\bITEM\s+5\b|\bITEM\s+6\b",
-                2_500,
-            );
-            let full_excerpt = assemble_excerpt(
-                &filing.form,
-                &filing.filing_date,
-                None,
-                risk_factors.as_deref(),
-                mda.as_deref(),
-                &plain,
-                7_500,
-            );
+    if is_annual {
+        let business = extract_section(
+            &plain,
+            r"(?i)\bITEM\s+1\s*[\.\:\-\u{2013}\u{2014}]\s*BUSINESS\b",
+            r"(?i)\bITEM\s+1A\s*[\.\:\-\u{2013}\u{2014}]?\s*RISK\s+FACTORS\b",
+            5_500,
+        );
+        let risk_factors = extract_section(
+            &plain,
+            r"(?i)\bITEM\s+1A\s*[\.\:\-\u{2013}\u{2014}]?\s*RISK\s+FACTORS\b",
+            r"(?i)\bITEM\s+1[BC]\s*[\.\:\-\u{2013}\u{2014}]|\bITEM\s+2\s*[\.\:\-\u{2013}\u{2014}]?\s*PROPERTIES\b",
+            5_500,
+        );
+        let mda = extract_section(
+            &plain,
+            r"(?i)\bITEM\s+7\s*[\.\:\-\u{2013}\u{2014}]\s*MANAGEMENT['\u{2019}]?S\s+DISCUSSION",
+            r"(?i)\bITEM\s+7A\s*[\.\:\-\u{2013}\u{2014}]|\bITEM\s+8\s*[\.\:\-\u{2013}\u{2014}]?\s*FINANCIAL\s+STATEMENTS\b",
+            6_500,
+        );
 
-            Ok(FilingExcerpt {
-                form: filing.form.clone(),
-                filing_date: filing.filing_date.clone(),
-                report_date: filing.report_date.clone(),
-                document_url: filing.document_url.clone(),
-                business: None,
-                risk_factors,
-                mda,
-                full_excerpt,
-            })
+        let full_excerpt = assemble_excerpt(
+            &filing.form,
+            &filing.filing_date,
+            business.as_deref(),
+            risk_factors.as_deref(),
+            mda.as_deref(),
+            &plain,
+            18_000,
+        );
+
+        FilingExcerpt {
+            form: filing.form.clone(),
+            filing_date: filing.filing_date.clone(),
+            report_date: filing.report_date.clone(),
+            document_url: filing.document_url.clone(),
+            business,
+            risk_factors,
+            mda,
+            full_excerpt,
+        }
+    } else {
+        let mda = extract_section(
+            &plain,
+            r"(?i)\bITEM\s+2\s*[\.\:\-\u{2013}\u{2014}]\s*MANAGEMENT['\u{2019}]?S\s+DISCUSSION",
+            r"(?i)\bITEM\s+3\s*[\.\:\-\u{2013}\u{2014}]?\s*QUANTITATIVE|\bITEM\s+4\s*[\.\:\-\u{2013}\u{2014}]?\s*CONTROLS",
+            5_000,
+        );
+        let risk_factors = extract_section(
+            &plain,
+            r"(?i)\bITEM\s+1A\s*[\.\:\-\u{2013}\u{2014}]?\s*RISK\s+FACTORS\b",
+            r"(?i)\bITEM\s+2\s*[\.\:\-\u{2013}\u{2014}]?\s*UNREGISTERED|\bITEM\s+5\b|\bITEM\s+6\b",
+            2_500,
+        );
+        let full_excerpt = assemble_excerpt(
+            &filing.form,
+            &filing.filing_date,
+            None,
+            risk_factors.as_deref(),
+            mda.as_deref(),
+            &plain,
+            7_500,
+        );
+
+        FilingExcerpt {
+            form: filing.form.clone(),
+            filing_date: filing.filing_date.clone(),
+            report_date: filing.report_date.clone(),
+            document_url: filing.document_url.clone(),
+            business: None,
+            risk_factors,
+            mda,
+            full_excerpt,
         }
     }
 }
@@ -668,7 +765,9 @@ pub fn decode_html_entities(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&' {
-            if let Some(semi) = s[i..].find(';') {
+            // Bound lookahead to 14 bytes so bare '&' never scans megabytes of filing text
+            let lookahead_end = floor_char_boundary(s, (i + 14).min(bytes.len()));
+            if let Some(semi) = s[i..lookahead_end].find(';') {
                 if semi <= 12 {
                     let entity = &s[i + 1..i + semi];
                     let replacement = match entity {

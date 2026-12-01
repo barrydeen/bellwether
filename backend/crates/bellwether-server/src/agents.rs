@@ -1,9 +1,11 @@
+use std::time::{Duration, Instant};
+
 use anyhow::{anyhow, Context, Result};
 use bellwether_data::{
     FilingExcerpts, FinancialPeriod, FinancialRatios, FinancialsBundle, FullStockData,
     StockOverview, ValuationSummary,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -243,22 +245,32 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
     };
 
     let (excerpts_res, raw_news_res) = tokio::join!(
-        state.data_client.fetch_filing_excerpts(&ticker),
-        state
-            .data_client
-            .fetch_raw_news(&ticker, Some(&full_data.overview.company_name)),
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            state.data_client.fetch_filing_excerpts(&ticker)
+        ),
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            state
+                .data_client
+                .fetch_raw_news(&ticker, Some(&full_data.overview.company_name))
+        ),
     );
 
     let excerpts = match excerpts_res {
-        Ok(ex) => Some(ex),
-        Err(err) => {
+        Ok(Ok(ex)) => Some(ex),
+        Ok(Err(err)) => {
             warn!(ticker = %ticker, error = %err, "Could not fetch 10-K/10-Q HTML excerpts; continuing with XBRL + metadata");
+            None
+        }
+        Err(_) => {
+            warn!(ticker = %ticker, "Timed out fetching 10-K/10-Q HTML excerpts after 45s; continuing with XBRL + metadata");
             None
         }
     };
 
     let mut new_news_count = 0usize;
-    if let Ok(raw_items) = raw_news_res {
+    if let Ok(Ok(raw_items)) = raw_news_res {
         for item in raw_items {
             let art = NewsArticle {
                 id: Uuid::new_v4().to_string(),
@@ -836,40 +848,144 @@ pub async fn analyze_news_batch(
     Ok(updated)
 }
 
-pub async fn fetch_or_load_full_bundle(state: &AppState, ticker: &str) -> Result<FullStockData> {
+pub const SNAPSHOT_TTL_SECS: i64 = 6 * 3600;
+const FULL_BUNDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+pub fn is_snapshot_fresh(updated_at: &str) -> bool {
+    DateTime::parse_from_rfc3339(updated_at)
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds() < SNAPSHOT_TTL_SECS)
+        .unwrap_or(false)
+}
+
+pub async fn load_cached_full_bundle(
+    state: &AppState,
+    ticker: &str,
+    require_fresh: bool,
+) -> Result<Option<FullStockData>> {
     let ticker_upper = ticker.trim().to_uppercase();
-    match state.data_client.fetch_full_bundle(&ticker_upper).await {
-        Ok(full) => {
+    let Some(snap) = state.db.get_stock_snapshot(&ticker_upper).await? else {
+        return Ok(None);
+    };
+    if require_fresh && !is_snapshot_fresh(&snap.updated_at) {
+        return Ok(None);
+    }
+    if let (Some(o), Some(f), Some(v)) = (
+        snap.overview_json,
+        snap.financials_json,
+        snap.valuation_json,
+    ) {
+        if let (Ok(overview), Ok(financials), Ok(valuation)) = (
+            serde_json::from_str::<StockOverview>(&o),
+            serde_json::from_str::<FinancialsBundle>(&f),
+            serde_json::from_str::<ValuationSummary>(&v),
+        ) {
+            return Ok(Some(FullStockData {
+                overview,
+                financials,
+                valuation,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Fetches or loads a stock's full SEC + market bundle with per-ticker singleflight coalescing
+/// and a strict timeout so concurrent `/overview`, `/financials`, and `/valuation` calls only
+/// hit SEC EDGAR / Yahoo once and can never hang indefinitely.
+pub async fn fetch_or_load_full_bundle(state: &AppState, ticker: &str) -> Result<FullStockData> {
+    fetch_full_bundle_coalesced(state, ticker, false, FULL_BUNDLE_TIMEOUT).await
+}
+
+pub async fn force_refresh_full_bundle(state: &AppState, ticker: &str) -> Result<FullStockData> {
+    fetch_full_bundle_coalesced(state, ticker, true, FULL_BUNDLE_TIMEOUT).await
+}
+
+pub async fn fetch_full_bundle_coalesced(
+    state: &AppState,
+    ticker: &str,
+    force_refresh: bool,
+    timeout_dur: Duration,
+) -> Result<FullStockData> {
+    let ticker_upper = ticker.trim().to_uppercase();
+    let lock = state.ticker_fetch_lock(&ticker_upper).await;
+    let _guard = lock.lock().await;
+
+    // Re-check fresh cache after acquiring per-ticker lock (coalesces concurrent page-load requests)
+    if !force_refresh {
+        if let Some(cached) = load_cached_full_bundle(state, &ticker_upper, true).await? {
+            info!(
+                ticker = %ticker_upper,
+                "Served fresh SEC/market bundle from cache (coalesced)"
+            );
+            return Ok(cached);
+        }
+    }
+
+    let started = Instant::now();
+    info!(
+        ticker = %ticker_upper,
+        force_refresh = force_refresh,
+        timeout_secs = timeout_dur.as_secs(),
+        "Starting SEC EDGAR & market data fetch"
+    );
+
+    let fetch_res = tokio::time::timeout(
+        timeout_dur,
+        state.data_client.fetch_full_bundle(&ticker_upper),
+    )
+    .await;
+
+    match fetch_res {
+        Ok(Ok(full)) => {
             cache_full_bundle(state, &full).await;
+            info!(
+                ticker = %ticker_upper,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                price = full.overview.quote.price,
+                annual_periods = full.financials.annual.len(),
+                "Completed SEC EDGAR & market data fetch"
+            );
             Ok(full)
         }
-        Err(fetch_err) => {
-            // Fallback to cached snapshot if live network fetch failed
-            if let Some(snap) = state.db.get_stock_snapshot(&ticker_upper).await? {
-                if let (Some(o), Some(f), Some(v)) = (
-                    snap.overview_json,
-                    snap.financials_json,
-                    snap.valuation_json,
-                ) {
-                    if let (Ok(overview), Ok(financials), Ok(valuation)) = (
-                        serde_json::from_str::<StockOverview>(&o),
-                        serde_json::from_str::<FinancialsBundle>(&f),
-                        serde_json::from_str::<ValuationSummary>(&v),
-                    ) {
-                        warn!(
-                            ticker = %ticker_upper,
-                            error = %fetch_err,
-                            "Live fetch failed; falling back to cached stock snapshot"
-                        );
-                        return Ok(FullStockData {
-                            overview,
-                            financials,
-                            valuation,
-                        });
-                    }
+        Ok(Err(fetch_err)) => {
+            warn!(
+                ticker = %ticker_upper,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                error = %fetch_err,
+                "Live SEC/market fetch failed"
+            );
+            if !force_refresh {
+                if let Some(cached) = load_cached_full_bundle(state, &ticker_upper, false).await? {
+                    warn!(
+                        ticker = %ticker_upper,
+                        "Falling back to stale cached stock snapshot after live fetch failure"
+                    );
+                    return Ok(cached);
                 }
             }
             Err(anyhow!(fetch_err))
+        }
+        Err(_) => {
+            warn!(
+                ticker = %ticker_upper,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                timeout_secs = timeout_dur.as_secs(),
+                "SEC/market data fetch timed out"
+            );
+            if !force_refresh {
+                if let Some(cached) = load_cached_full_bundle(state, &ticker_upper, false).await? {
+                    warn!(
+                        ticker = %ticker_upper,
+                        "Falling back to stale cached stock snapshot after timeout"
+                    );
+                    return Ok(cached);
+                }
+            }
+            Err(anyhow!(
+                "Timed out fetching SEC EDGAR & market data for {} after {}s",
+                ticker_upper,
+                timeout_dur.as_secs()
+            ))
         }
     }
 }

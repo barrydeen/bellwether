@@ -166,6 +166,20 @@ fn test_html_strip_and_rss_parse() {
     );
 }
 
+#[test]
+fn test_decode_html_entities_linear_on_bare_ampersands() {
+    // Regression test: thousands of bare '&' without ';' must remain linear-time (no O(N^2) scan)
+    let input = "A & B ".repeat(50_000);
+    let started = std::time::Instant::now();
+    let out = bellwether_data::sec::decode_html_entities(&input);
+    assert_eq!(out.len(), input.len());
+    assert!(
+        started.elapsed().as_millis() < 500,
+        "decode_html_entities took too long: {:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn test_live_googl_end_to_end() {
     let client = DataClient::new(None).expect("DataClient init");

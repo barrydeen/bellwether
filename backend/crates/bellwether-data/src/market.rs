@@ -1,15 +1,20 @@
 use std::collections::BTreeMap;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{DataError, Result};
 
 const YAHOO_USER_AGENT: &str = "BellwetherResearch/0.1";
 const NASDAQ_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0";
+const YAHOO_TIMEOUT: StdDuration = StdDuration::from_secs(8);
+const NASDAQ_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const STOOQ_TIMEOUT: StdDuration = StdDuration::from_secs(8);
+const MARKET_OVERALL_TIMEOUT: StdDuration = StdDuration::from_secs(25);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PricePoint {
@@ -60,8 +65,41 @@ impl MarketClient {
             return Err(DataError::InvalidInput("Ticker cannot be empty".into()));
         }
 
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            MARKET_OVERALL_TIMEOUT,
+            self.fetch_market_history_inner(&sym),
+        )
+        .await
+        .map_err(|_| {
+            warn!(
+                ticker = %sym,
+                elapsed_ms = started.elapsed().as_millis(),
+                "Market data fetch timed out across all providers"
+            );
+            DataError::Upstream(format!(
+                "Market data fetch timed out after {}s for {sym}",
+                MARKET_OVERALL_TIMEOUT.as_secs()
+            ))
+        })?;
+
+        if let Ok(ref hist) = res {
+            info!(
+                ticker = %sym,
+                source = %hist.quote.source,
+                price = hist.quote.price,
+                daily_pts = hist.daily_1y.len(),
+                weekly_pts = hist.weekly_5y.len(),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Fetched market price history"
+            );
+        }
+        res
+    }
+
+    async fn fetch_market_history_inner(&self, sym: &str) -> Result<MarketHistory> {
         // Primary: Yahoo Finance public chart API
-        match self.fetch_yahoo(&sym).await {
+        match self.fetch_yahoo(sym).await {
             Ok(hist) => return Ok(hist),
             Err(e) => {
                 warn!(ticker = %sym, error = %e, "Yahoo Finance failed, trying Nasdaq public API fallback");
@@ -69,7 +107,7 @@ impl MarketClient {
         }
 
         // Fallback 1: Nasdaq public quote + 5y historical API (covers both NASDAQ and NYSE stocks)
-        match self.fetch_nasdaq(&sym).await {
+        match self.fetch_nasdaq(sym).await {
             Ok(hist) => return Ok(hist),
             Err(e) => {
                 warn!(ticker = %sym, error = %e, "Nasdaq API failed, trying Stooq CSV fallback");
@@ -77,7 +115,7 @@ impl MarketClient {
         }
 
         // Fallback 2: Stooq CSV
-        self.fetch_stooq(&sym).await
+        self.fetch_stooq(sym).await
     }
 
     async fn fetch_yahoo(&self, ticker: &str) -> Result<MarketHistory> {
@@ -126,6 +164,7 @@ impl MarketClient {
             let resp = self
                 .http
                 .get(&url)
+                .timeout(YAHOO_TIMEOUT)
                 .header(reqwest::header::USER_AGENT, YAHOO_USER_AGENT)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
@@ -137,6 +176,11 @@ impl MarketClient {
                     if status.is_success() {
                         let v: serde_json::Value = r.json().await?;
                         return Ok(v);
+                    }
+                    if status == reqwest::StatusCode::NOT_FOUND {
+                        return Err(DataError::NotFound(format!(
+                            "Yahoo chart symbol not found: {yahoo_sym}"
+                        )));
                     }
                     last_err = Some(if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                         DataError::RateLimited(format!("Yahoo chart 429 on {host}"))
@@ -167,6 +211,7 @@ impl MarketClient {
         let (info_resp, hist_resp) = tokio::try_join!(
             self.http
                 .get(&info_url)
+                .timeout(NASDAQ_TIMEOUT)
                 .header(reqwest::header::USER_AGENT, NASDAQ_USER_AGENT)
                 .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
                 .header("Origin", "https://www.nasdaq.com")
@@ -174,6 +219,7 @@ impl MarketClient {
                 .send(),
             self.http
                 .get(&hist_url)
+                .timeout(NASDAQ_TIMEOUT)
                 .header(reqwest::header::USER_AGENT, NASDAQ_USER_AGENT)
                 .header(reqwest::header::ACCEPT, "application/json, text/plain, */*")
                 .header("Origin", "https://www.nasdaq.com")
@@ -276,6 +322,7 @@ impl MarketClient {
         let resp = self
             .http
             .get(&url)
+            .timeout(STOOQ_TIMEOUT)
             .header(reqwest::header::USER_AGENT, YAHOO_USER_AGENT)
             .send()
             .await?;
