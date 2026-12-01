@@ -1,0 +1,34 @@
+[Unit]
+Description=Bellwether AI Equity Research Platform
+Documentation=https://github.com/bellwether-research/bellwether
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bellwether
+Group=bellwether
+WorkingDirectory=/opt/bellwether
+EnvironmentFile=-/etc/bellwether/bellwether.env
+Environment=PORT=8080
+Environment=DATABASE_URL=sqlite:///var/lib/bellwether/bellwether.db?mode=rwc
+Environment=STATIC_DIR=/opt/bellwether/static
+Environment=SEC_USER_AGENT=BellwetherResearch/0.1 (research@bellwether.local)
+Environment=NEWS_REFRESH_HOURS=24
+Environment=RUST_LOG=info,bellwether_server=info,bellwether_data=info
+ExecStart=/usr/local/bin/bellwether-server
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0027
+
+# Compatible with both privileged and unprivileged LXC containers (even with nesting=0).
+# If running with nesting=1 or on a VM/bare-metal host, you may also enable:
+# ProtectSystem=strict
+# ProtectHome=true
+# PrivateTmp=true
+# ReadWritePaths=/var/lib/bellwether
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,37 @@
+services:
+  bellwether:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: bellwether:latest
+    container_name: bellwether
+    restart: unless-stopped
+    ports:
+      - "${BELLWETHER_PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "sqlite:///data/bellwether.db?mode=rwc"
+      STATIC_DIR: "/app/static"
+      # Point to any OpenAI-compatible /v1 endpoint (Ollama, vLLM, llama.cpp, LM Studio, OpenAI, OpenRouter)
+      # Use host.docker.internal to reach an LLM running on the Docker host.
+      LLM_BASE_URL: "${LLM_BASE_URL:-http://host.docker.internal:11434/v1}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_MODEL: "${LLM_MODEL:-}"
+      # Required by SEC EDGAR fair-access policy: AppName/Version (contact@domain)
+      SEC_USER_AGENT: "${SEC_USER_AGENT:-BellwetherResearch/0.1 (research@bellwether.local)}"
+      NEWS_REFRESH_HOURS: "${NEWS_REFRESH_HOURS:-24}"
+      RUST_LOG: "${RUST_LOG:-info,bellwether_server=info,bellwether_data=info}"
+    volumes:
+      - bellwether_data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  bellwether_data:
+    driver: local
