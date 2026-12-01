@@ -369,7 +369,7 @@
                 id="llm-url"
                 type="url"
                 bind:value={llmBaseUrl}
-                placeholder="http://192.168.0.69:8888/v1"
+                placeholder="http://localhost:11434/v1"
                 class="input-field mono-num text-xs"
               />
               <p class="text-[11px] text-[var(--text-muted)] mt-1">

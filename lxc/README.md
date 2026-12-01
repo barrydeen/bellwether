@@ -50,7 +50,7 @@ Inside the container, clone the repository (or push your local checkout with `pc
 
 ```bash
 apt-get update && apt-get install -y git
-git clone https://github.com/bellwether-research/bellwether.git /tmp/bellwether-src
+git clone https://github.com/barrydeen/bellwether.git /tmp/bellwether-src
 cd /tmp/bellwether-src
 
 bash lxc/install.sh \
@@ -92,7 +92,7 @@ lxc-create -n bellwether -t download -- -d debian -r bookworm -a amd64
 lxc-start -n bellwether
 lxc-attach -n bellwether -- bash -c '
   apt-get update && apt-get install -y git
-  git clone https://github.com/bellwether-research/bellwether.git /tmp/bellwether-src
+  git clone https://github.com/barrydeen/bellwether.git /tmp/bellwether-src
   cd /tmp/bellwether-src && bash lxc/install.sh
 '
 ```

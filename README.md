@@ -96,7 +96,7 @@ The fastest way to run Bellwether is via Docker Compose. A single container buil
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/bellwether-research/bellwether.git
+git clone https://github.com/barrydeen/bellwether.git
 cd bellwether
 
 # 2. Create your environment file and set your LLM endpoint & SEC User-Agent
@@ -128,7 +128,7 @@ Inside a fresh Debian/Ubuntu LXC container as `root`:
 
 ```bash
 apt-get update && apt-get install -y git
-git clone https://github.com/bellwether-research/bellwether.git /tmp/bellwether-src
+git clone https://github.com/barrydeen/bellwether.git /tmp/bellwether-src
 cd /tmp/bellwether-src
 
 bash lxc/install.sh \
@@ -270,6 +270,17 @@ SEC.gov requires automated clients accessing EDGAR APIs (`www.sec.gov` and `data
   ```text
   SEC_USER_AGENT="BellwetherResearch/0.1 (your-name@yourdomain.com)"
   ```
+
+---
+
+## Contributing & Community
+
+Contributions are welcome! Please review our community documentation before getting started:
+
+- **[Contributing Guide](CONTRIBUTING.md)** — local setup, testing commands, and PR guidelines
+- **[Code of Conduct](CODE_OF_CONDUCT.md)** — community standards (Contributor Covenant v2.1)
+- **[Security Policy](SECURITY.md)** — vulnerability reporting and self-hosted security notes
+- **[Changelog](CHANGELOG.md)** — version history and release notes
 
 ---
 

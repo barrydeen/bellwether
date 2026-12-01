@@ -1,6 +1,6 @@
 [Unit]
 Description=Bellwether AI Equity Research Platform
-Documentation=https://github.com/bellwether-research/bellwether
+Documentation=https://github.com/barrydeen/bellwether
 After=network-online.target
 Wants=network-online.target
 

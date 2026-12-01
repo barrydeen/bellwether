@@ -1368,7 +1368,7 @@ mod tests {
 
     fn sample_settings(global_model: &str, agent_models: AgentModelConfig) -> SettingsResponse {
         SettingsResponse {
-            llm_base_url: "http://192.168.0.69:8888/v1".to_string(),
+            llm_base_url: "http://localhost:11434/v1".to_string(),
             llm_api_key: String::new(),
             llm_model: global_model.to_string(),
             sec_user_agent: "BellwetherTest/0.1".to_string(),
