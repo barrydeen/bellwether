@@ -10,8 +10,9 @@ use sqlx::{Row, SqlitePool};
 use tracing::info;
 
 use crate::models::{
-    NewsArticle, NewsDigest, ResearchJob, ResearchReport, ResearchReportSummary, ResearchSection,
-    ResearchStageStatus, SettingsResponse, StockSnapshotRow, UpdateSettingsRequest, WatchlistItem,
+    AgentModelConfig, NewsArticle, NewsDigest, ResearchJob, ResearchReport, ResearchReportSummary,
+    ResearchSection, ResearchStageStatus, SettingsResponse, StockSnapshotRow,
+    UpdateSettingsRequest, WatchlistItem,
 };
 
 #[derive(Clone)]
@@ -25,6 +26,7 @@ pub struct EnvDefaults {
     pub llm_model: String,
     pub sec_user_agent: String,
     pub news_refresh_hours: i64,
+    pub agent_models: AgentModelConfig,
 }
 
 impl EnvDefaults {
@@ -41,6 +43,32 @@ impl EnvDefaults {
                 .and_then(|v| v.parse::<i64>().ok())
                 .filter(|&h| h >= 1)
                 .unwrap_or(24),
+            agent_models: AgentModelConfig {
+                business_moat: std::env::var("LLM_MODEL_BUSINESS_MOAT")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                financial_valuation: std::env::var("LLM_MODEL_FINANCIAL_VALUATION")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                risk_bear: std::env::var("LLM_MODEL_RISK_BEAR")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                news_catalyst: std::env::var("LLM_MODEL_NEWS_CATALYST")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                chief_editor: std::env::var("LLM_MODEL_CHIEF_EDITOR")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                news_summarizer: std::env::var("LLM_MODEL_NEWS_SUMMARIZER")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            },
         }
     }
 }
@@ -195,6 +223,30 @@ impl Database {
             ("llm_api_key", defaults.llm_api_key.as_str()),
             ("llm_model", defaults.llm_model.as_str()),
             ("sec_user_agent", defaults.sec_user_agent.as_str()),
+            (
+                "llm_model_business_moat",
+                defaults.agent_models.business_moat.as_str(),
+            ),
+            (
+                "llm_model_financial_valuation",
+                defaults.agent_models.financial_valuation.as_str(),
+            ),
+            (
+                "llm_model_risk_bear",
+                defaults.agent_models.risk_bear.as_str(),
+            ),
+            (
+                "llm_model_news_catalyst",
+                defaults.agent_models.news_catalyst.as_str(),
+            ),
+            (
+                "llm_model_chief_editor",
+                defaults.agent_models.chief_editor.as_str(),
+            ),
+            (
+                "llm_model_news_summarizer",
+                defaults.agent_models.news_summarizer.as_str(),
+            ),
         ];
 
         for (key, value) in pairs {
@@ -246,6 +298,7 @@ impl Database {
         let mut sec_user_agent =
             "BellwetherResearch/0.1 (research@bellwether.local)".to_string();
         let mut news_refresh_hours: i64 = 24;
+        let mut agent_models = AgentModelConfig::default();
 
         for row in rows {
             let key: String = row.get("key");
@@ -266,6 +319,12 @@ impl Database {
                         }
                     }
                 }
+                "llm_model_business_moat" => agent_models.business_moat = value,
+                "llm_model_financial_valuation" => agent_models.financial_valuation = value,
+                "llm_model_risk_bear" => agent_models.risk_bear = value,
+                "llm_model_news_catalyst" => agent_models.news_catalyst = value,
+                "llm_model_chief_editor" => agent_models.chief_editor = value,
+                "llm_model_news_summarizer" => agent_models.news_summarizer = value,
                 _ => {}
             }
         }
@@ -279,12 +338,13 @@ impl Database {
             sec_user_agent,
             news_refresh_hours,
             llm_configured,
+            agent_models,
         })
     }
 
     pub async fn update_settings(&self, req: &UpdateSettingsRequest) -> Result<SettingsResponse> {
         let now = Utc::now().to_rfc3339();
-        let updates: Vec<(&str, Option<String>)> = vec![
+        let mut updates: Vec<(&str, Option<String>)> = vec![
             (
                 "llm_base_url",
                 req.llm_base_url.as_ref().map(|s| s.trim().to_string()),
@@ -306,6 +366,33 @@ impl Database {
                 req.news_refresh_hours.map(|h| h.max(1).to_string()),
             ),
         ];
+
+        if let Some(am) = &req.agent_models {
+            updates.push((
+                "llm_model_business_moat",
+                am.business_moat.as_ref().map(|s| s.trim().to_string()),
+            ));
+            updates.push((
+                "llm_model_financial_valuation",
+                am.financial_valuation.as_ref().map(|s| s.trim().to_string()),
+            ));
+            updates.push((
+                "llm_model_risk_bear",
+                am.risk_bear.as_ref().map(|s| s.trim().to_string()),
+            ));
+            updates.push((
+                "llm_model_news_catalyst",
+                am.news_catalyst.as_ref().map(|s| s.trim().to_string()),
+            ));
+            updates.push((
+                "llm_model_chief_editor",
+                am.chief_editor.as_ref().map(|s| s.trim().to_string()),
+            ));
+            updates.push((
+                "llm_model_news_summarizer",
+                am.news_summarizer.as_ref().map(|s| s.trim().to_string()),
+            ));
+        }
 
         for (key, maybe_val) in updates {
             if let Some(val) = maybe_val {
@@ -1112,7 +1199,53 @@ mod tests {
             llm_model: "auto".to_string(),
             sec_user_agent: "BellwetherTest/0.1 (test@bellwether.local)".to_string(),
             news_refresh_hours: 12,
+            agent_models: AgentModelConfig {
+                chief_editor: "claude-opus-4".to_string(),
+                news_summarizer: "gpt-4o-mini".to_string(),
+                ..Default::default()
+            },
         }
+    }
+
+    #[tokio::test]
+    async fn test_agent_models_persistence_and_hydration() {
+        let db = Database::connect("sqlite::memory:", &test_defaults())
+            .await
+            .expect("connect in-memory sqlite");
+
+        // Verify env default hydration
+        let settings = db.get_settings().await.unwrap();
+        assert_eq!(settings.agent_models.chief_editor, "claude-opus-4");
+        assert_eq!(settings.agent_models.news_summarizer, "gpt-4o-mini");
+        assert_eq!(settings.agent_models.business_moat, "");
+
+        // Partial update via JSON (including null to clear and string to set, omitting untouched fields)
+        let partial_req: UpdateSettingsRequest = serde_json::from_str(
+            r#"{
+                "agent_models": {
+                    "business_moat": "gpt-4.1",
+                    "financial_valuation": "o3-mini",
+                    "chief_editor": null
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let updated = db.update_settings(&partial_req).await.unwrap();
+        assert_eq!(updated.agent_models.business_moat, "gpt-4.1");
+        assert_eq!(updated.agent_models.financial_valuation, "o3-mini");
+        assert_eq!(updated.agent_models.chief_editor, ""); // cleared by null
+        assert_eq!(updated.agent_models.news_summarizer, "gpt-4o-mini"); // untouched
+        assert_eq!(updated.agent_models.risk_bear, "");
+
+        // Partial update with empty string clears field
+        let clear_req: UpdateSettingsRequest = serde_json::from_str(
+            r#"{"agent_models": {"business_moat": ""}}"#,
+        )
+        .unwrap();
+        let cleared = db.update_settings(&clear_req).await.unwrap();
+        assert_eq!(cleared.agent_models.business_moat, "");
+        assert_eq!(cleared.agent_models.financial_valuation, "o3-mini");
     }
 
     #[tokio::test]

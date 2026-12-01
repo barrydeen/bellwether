@@ -188,16 +188,24 @@ pub fn parse_cro_synthesis(
         };
     }
 
-    // Graceful fallback if JSON parsing fails completely
+    // Graceful fallback if JSON parsing fails completely — never leak raw JSON braces into summary
     let cleaned = strip_think_blocks(raw);
+    let looks_like_json = cleaned.trim_start().starts_with('{')
+        || cleaned.contains("\"verdict\"")
+        || cleaned.contains("\"executive_summary\"");
+
     let verdict = infer_verdict_from_upside(fallback_fair_value, current_price);
-    let summary = cleaned
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let summary = if looks_like_json {
+        String::new()
+    } else {
+        cleaned
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
 
     CroSynthesis {
         verdict,
@@ -210,7 +218,7 @@ pub fn parse_cro_synthesis(
         },
         bull_thesis_points: vec![],
         bear_risk_points: vec![],
-        verdict_rationale_markdown: if cleaned.is_empty() {
+        verdict_rationale_markdown: if cleaned.is_empty() || looks_like_json {
             "Valuation verdict anchored to deterministic DCF base case and multiples analysis."
                 .to_string()
         } else {
@@ -359,6 +367,21 @@ pub fn assemble_markdown_report(
         "**Date:** {} | **Verdict:** {} | **Conviction:** {} | **Current Price:** {} | **Fair Value:** {} ({}) | **Model:** `{}`\n\n",
         date, verdict, conviction, price_str, fv_str, upside_str, model_used
     ));
+    let agent_model_notes: Vec<String> = sections
+        .iter()
+        .filter_map(|s| {
+            s.model_used
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .map(|m| format!("{}: `{}`", s.agent_name, m))
+        })
+        .collect();
+    if !agent_model_notes.is_empty() {
+        md.push_str(&format!(
+            "**Agent Models:** {}\n\n",
+            agent_model_notes.join(" · ")
+        ));
+    }
     md.push_str("---\n\n");
     md.push_str("## Executive Summary\n\n");
     md.push_str(executive_summary);
@@ -372,7 +395,18 @@ pub fn assemble_markdown_report(
 
     for section in sections {
         md.push_str(&format!("## {}\n\n", section.title));
-        md.push_str(&format!("*Prepared by: {}*\n\n", section.agent_name));
+        if let Some(m) = section
+            .model_used
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+        {
+            md.push_str(&format!(
+                "*Prepared by: {} · Model: `{}`*\n\n",
+                section.agent_name, m
+            ));
+        } else {
+            md.push_str(&format!("*Prepared by: {}*\n\n", section.agent_name));
+        }
         md.push_str(section.content_markdown.trim());
         md.push_str("\n\n");
     }
@@ -542,6 +576,42 @@ mod tests {
         assert_eq!(parsed.conviction, "High");
         assert_eq!(parsed.fair_value_estimate, Some(215.5));
         assert_eq!(parsed.bull_thesis_points.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_cro_synthesis_truncated_json_recovery() {
+        // Simulates a reasoning model hitting max_tokens mid-sentence inside verdict_rationale_markdown
+        let truncated_raw = r###"{
+  "verdict": "Hold",
+  "conviction": "Medium",
+  "fair_value_estimate": 265.0,
+  "executive_summary": "Alphabet boasts an exceptional franchise and strong Cloud growth, though heavy AI CapEx compresses near-term FCF.",
+  "bull_thesis_points": ["Search and YouTube moat", "Cloud margin expansion", "Fortress balance sheet"],
+  "bear_risk_points": ["$159B CapEx surge", "Antitrust overhang"],
+  "verdict_rationale_markdown": "## Valuation Anchor\n\nOur blended fair value of $265 reflects DCF base case ($216.37) and bull case ($306.60) while waiting for CapEx to norm"###;
+
+        let parsed = parse_cro_synthesis(truncated_raw, Some(216.37), Some(299.16));
+        assert_eq!(parsed.verdict, "Hold");
+        assert_eq!(parsed.conviction, "Medium");
+        assert_eq!(parsed.fair_value_estimate, Some(265.0));
+        assert!(parsed
+            .executive_summary
+            .starts_with("Alphabet boasts an exceptional franchise"));
+        assert!(!parsed.executive_summary.contains('{'));
+        assert_eq!(parsed.bull_thesis_points.len(), 3);
+        assert_eq!(parsed.bear_risk_points.len(), 2);
+        assert!(parsed
+            .verdict_rationale_markdown
+            .contains("Our blended fair value of $265"));
+    }
+
+    #[test]
+    fn test_parse_cro_synthesis_never_leaks_raw_json_on_corrupt_input() {
+        let broken = "{ \"verdict\": \"Hold\", broken_unparseable_syntax";
+        let parsed = parse_cro_synthesis(broken, Some(216.37), Some(299.16));
+        assert!(!parsed.executive_summary.contains('{'));
+        assert!(!parsed.executive_summary.contains("\"verdict\""));
+        assert!(!parsed.verdict_rationale_markdown.contains('{'));
     }
 
     #[test]

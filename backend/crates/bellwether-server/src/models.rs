@@ -1,10 +1,51 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
     pub version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AgentModelConfig {
+    #[serde(default)]
+    pub business_moat: String,
+    #[serde(default)]
+    pub financial_valuation: String,
+    #[serde(default)]
+    pub risk_bear: String,
+    #[serde(default)]
+    pub news_catalyst: String,
+    #[serde(default)]
+    pub chief_editor: String,
+    #[serde(default)]
+    pub news_summarizer: String,
+}
+
+fn deserialize_optional_nullable_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    // Present field with `null` becomes `Some("")` so callers can clear an override with null or ""
+    Ok(Some(opt.unwrap_or_default()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateAgentModelConfig {
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub business_moat: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub financial_valuation: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub risk_bear: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub news_catalyst: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub chief_editor: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
+    pub news_summarizer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +56,7 @@ pub struct SettingsResponse {
     pub sec_user_agent: String,
     pub news_refresh_hours: i64,
     pub llm_configured: bool,
+    pub agent_models: AgentModelConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -24,6 +66,21 @@ pub struct UpdateSettingsRequest {
     pub llm_model: Option<String>,
     pub sec_user_agent: Option<String>,
     pub news_refresh_hours: Option<i64>,
+    pub agent_models: Option<UpdateAgentModelConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DiscoverModelsRequest {
+    pub llm_base_url: Option<String>,
+    pub llm_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverModelsResponse {
+    pub ok: bool,
+    pub models: Vec<String>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -108,6 +165,8 @@ pub struct ResearchStageStatus {
     pub agent_role: String,
     pub status: String, // "pending" | "running" | "completed" | "failed"
     pub summary: Option<String>,
+    #[serde(default)]
+    pub model_used: Option<String>,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
 }
@@ -131,6 +190,8 @@ pub struct ResearchSection {
     pub id: String,
     pub title: String,
     pub agent_name: String,
+    #[serde(default)]
+    pub model_used: Option<String>,
     pub content_markdown: String,
     pub key_points: Vec<String>,
 }

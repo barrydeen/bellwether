@@ -2,6 +2,8 @@ import type {
   AddWatchlistPayload,
   CustomDcfResponse,
   DcfAssumptions,
+  DiscoverModelsPayload,
+  DiscoverModelsResponse,
   FinancialsResponse,
   HealthResponse,
   NewsFeedResponse,
@@ -67,6 +69,11 @@ export const api = {
     }),
   testLlm: (payload: TestLlmPayload = {}) =>
     request<TestLlmResponse>('/api/settings/test-llm', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  discoverModels: (payload: DiscoverModelsPayload = {}) =>
+    request<DiscoverModelsResponse>('/api/settings/models', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

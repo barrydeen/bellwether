@@ -3,6 +3,15 @@ export interface HealthResponse {
   version: string;
 }
 
+export interface AgentModelConfig {
+  business_moat: string;
+  financial_valuation: string;
+  risk_bear: string;
+  news_catalyst: string;
+  chief_editor: string;
+  news_summarizer: string;
+}
+
 export interface Settings {
   llm_base_url: string;
   llm_api_key: string;
@@ -10,6 +19,7 @@ export interface Settings {
   sec_user_agent: string;
   news_refresh_hours: number;
   llm_configured: boolean;
+  agent_models?: AgentModelConfig;
 }
 
 export interface UpdateSettingsPayload {
@@ -18,6 +28,19 @@ export interface UpdateSettingsPayload {
   llm_model?: string;
   sec_user_agent?: string;
   news_refresh_hours?: number;
+  agent_models?: Partial<AgentModelConfig>;
+}
+
+export interface DiscoverModelsPayload {
+  llm_base_url?: string;
+  llm_api_key?: string;
+}
+
+export interface DiscoverModelsResponse {
+  ok: boolean;
+  models: string[];
+  latency_ms: number;
+  error: string | null;
 }
 
 export interface TestLlmPayload {
@@ -321,6 +344,7 @@ export interface ResearchStage {
   agent_role: string;
   status: 'pending' | 'running' | 'completed' | 'failed' | string;
   summary: string | null;
+  model_used?: string | null;
   started_at: string | null;
   completed_at: string | null;
 }
@@ -356,6 +380,7 @@ export interface ResearchReportSection {
   id: string;
   title: string;
   agent_name: string;
+  model_used?: string | null;
   content_markdown: string;
   key_points: string[];
 }

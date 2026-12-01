@@ -17,6 +17,13 @@ services:
       LLM_BASE_URL: "${LLM_BASE_URL:-http://host.docker.internal:11434/v1}"
       LLM_API_KEY: "${LLM_API_KEY:-}"
       LLM_MODEL: "${LLM_MODEL:-}"
+      # Optional per-agent / per-task model overrides (empty inherits LLM_MODEL)
+      LLM_MODEL_BUSINESS_MOAT: "${LLM_MODEL_BUSINESS_MOAT:-}"
+      LLM_MODEL_FINANCIAL_VALUATION: "${LLM_MODEL_FINANCIAL_VALUATION:-}"
+      LLM_MODEL_RISK_BEAR: "${LLM_MODEL_RISK_BEAR:-}"
+      LLM_MODEL_NEWS_CATALYST: "${LLM_MODEL_NEWS_CATALYST:-}"
+      LLM_MODEL_CHIEF_EDITOR: "${LLM_MODEL_CHIEF_EDITOR:-}"
+      LLM_MODEL_NEWS_SUMMARIZER: "${LLM_MODEL_NEWS_SUMMARIZER:-}"
       # Required by SEC EDGAR fair-access policy: AppName/Version (contact@domain)
       SEC_USER_AGENT: "${SEC_USER_AGENT:-BellwetherResearch/0.1 (research@bellwether.local)}"
       NEWS_REFRESH_HOURS: "${NEWS_REFRESH_HOURS:-24}"

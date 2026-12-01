@@ -23,10 +23,10 @@ use crate::agents::{
     cache_full_bundle, fetch_or_load_full_bundle, launch_research_job, refresh_and_analyze_news,
 };
 use crate::models::{
-    CreateWatchlistRequest, DeleteWatchlistResponse, HealthResponse, NewsFeedResponse,
-    NewsRefreshResponse, ResearchJob, ResearchReport, ResearchReportSummary, SettingsResponse,
-    StockNewsResponse, TestLlmRequest, TestLlmResponse, UpdateSettingsRequest,
-    UpdateWatchlistRequest, WatchlistItem,
+    CreateWatchlistRequest, DeleteWatchlistResponse, DiscoverModelsRequest,
+    DiscoverModelsResponse, HealthResponse, NewsFeedResponse, NewsRefreshResponse, ResearchJob,
+    ResearchReport, ResearchReportSummary, SettingsResponse, StockNewsResponse, TestLlmRequest,
+    TestLlmResponse, UpdateSettingsRequest, UpdateWatchlistRequest, WatchlistItem,
 };
 use crate::state::AppState;
 
@@ -38,6 +38,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         // Settings
         .route("/api/settings", get(get_settings).put(update_settings))
+        .route("/api/settings/models", post(discover_models))
         .route("/api/settings/test-llm", post(test_llm))
         // Watchlist
         .route("/api/watchlist", get(list_watchlist).post(add_watchlist))
@@ -169,6 +170,23 @@ async fn update_settings(
             .await;
     }
     Ok(Json(settings))
+}
+
+async fn discover_models(
+    State(state): State<AppState>,
+    payload: Option<Json<DiscoverModelsRequest>>,
+) -> Result<Json<DiscoverModelsResponse>, ApiError> {
+    let saved = state.db.get_settings().await?;
+    let req = payload.map(|Json(r)| r).unwrap_or_default();
+
+    let base_url = req
+        .llm_base_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(saved.llm_base_url);
+    let api_key = req.llm_api_key.unwrap_or(saved.llm_api_key);
+
+    let res = state.llm.discover_models(&base_url, &api_key).await;
+    Ok(Json(res))
 }
 
 async fn test_llm(

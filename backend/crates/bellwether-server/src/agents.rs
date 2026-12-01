@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::models::{
     NewsArticle, NewsDigest, NewsRefreshResponse, ResearchJob, ResearchReport, ResearchSection,
-    ResearchStageStatus,
+    ResearchStageStatus, SettingsResponse,
 };
 use crate::prompts::{
     assemble_markdown_report, extract_bullet_takeaways, fallback_news_batch_analysis,
@@ -51,6 +51,67 @@ const STAGE_DEFS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Resolves the LLM model ID for a specific specialist/summarization task.
+/// Priority:
+/// 1. Explicit per-task override in `settings.agent_models` (if non-empty and not `"auto"`)
+/// 2. Global `settings.llm_model` (if non-empty and not `"auto"`)
+/// 3. `discovered_fallback` (the auto-discovered model ID from `/v1/models`)
+pub fn resolve_model_for_task(
+    settings: &SettingsResponse,
+    task_key: &str,
+    discovered_fallback: &str,
+) -> String {
+    let task_override = match task_key {
+        "business_moat" => settings.agent_models.business_moat.as_str(),
+        "financial_valuation" => settings.agent_models.financial_valuation.as_str(),
+        "risk_bear" => settings.agent_models.risk_bear.as_str(),
+        "news_catalyst" => settings.agent_models.news_catalyst.as_str(),
+        "chief_editor" | "chief_research_officer" => settings.agent_models.chief_editor.as_str(),
+        "news_summarizer" => settings.agent_models.news_summarizer.as_str(),
+        _ => "",
+    }
+    .trim();
+
+    if !task_override.is_empty() && !task_override.eq_ignore_ascii_case("auto") {
+        return task_override.to_string();
+    }
+
+    let global = settings.llm_model.trim();
+    if !global.is_empty() && !global.eq_ignore_ascii_case("auto") {
+        return global.to_string();
+    }
+
+    let fb = discovered_fallback.trim();
+    if !fb.is_empty() {
+        fb.to_string()
+    } else {
+        "auto".to_string()
+    }
+}
+
+/// Summarizes models used across a multi-agent report cleanly.
+/// Returns the single model name if uniform, or `"<chief_model> (+N specialist model[s])"` if mixed.
+pub fn summarize_models_used(chief_model: &str, specialist_models: &[&str]) -> String {
+    let mut others = std::collections::BTreeSet::new();
+    for m in specialist_models {
+        let trimmed = m.trim();
+        if !trimmed.is_empty() && trimmed != chief_model.trim() {
+            others.insert(trimmed.to_string());
+        }
+    }
+    if others.is_empty() {
+        chief_model.trim().to_string()
+    } else {
+        let n = others.len();
+        format!(
+            "{} (+{} specialist model{})",
+            chief_model.trim(),
+            n,
+            if n == 1 { "" } else { "s" }
+        )
+    }
+}
+
 pub fn create_initial_research_job(ticker: &str) -> ResearchJob {
     let now = Utc::now().to_rfc3339();
     let stages = STAGE_DEFS
@@ -61,6 +122,7 @@ pub fn create_initial_research_job(ticker: &str) -> ResearchJob {
             agent_role: (*role).to_string(),
             status: "pending".to_string(),
             summary: None,
+            model_used: None,
             started_at: None,
             completed_at: None,
         })
@@ -111,7 +173,7 @@ pub async fn launch_research_job(state: AppState, ticker: &str) -> Result<Resear
 async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Result<()> {
     let ticker = job.ticker.clone();
     job.status = "running".to_string();
-    mark_stage_running(&mut job, "data_gatherer", 5);
+    mark_stage_running(&mut job, "data_gatherer", 5, None);
     state.publish_job_update(&job).await;
 
     let settings = match state.db.get_settings().await {
@@ -128,22 +190,45 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         return Err(anyhow!(msg));
     }
 
-    let resolved_model = match state
-        .llm
-        .resolve_model(
-            &settings.llm_base_url,
-            &settings.llm_api_key,
-            &settings.llm_model,
-        )
-        .await
-    {
-        Ok(m) => m,
-        Err(err) => {
-            let msg = format!("Failed to resolve LLM model: {err}");
-            fail_job(&state, &mut job, "data_gatherer", &msg).await;
-            return Err(anyhow!(msg));
+    // Discover fallback model only if any research stage inherits global "auto" / empty default
+    let research_tasks = [
+        "business_moat",
+        "financial_valuation",
+        "risk_bear",
+        "news_catalyst",
+        "chief_editor",
+    ];
+    let needs_discovery = research_tasks
+        .iter()
+        .any(|k| resolve_model_for_task(&settings, k, "").eq_ignore_ascii_case("auto"));
+
+    let discovered_fallback = if needs_discovery {
+        match state
+            .llm
+            .resolve_model(
+                &settings.llm_base_url,
+                &settings.llm_api_key,
+                &settings.llm_model,
+            )
+            .await
+        {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = format!("Failed to resolve default LLM model: {err}");
+                fail_job(&state, &mut job, "data_gatherer", &msg).await;
+                return Err(anyhow!(msg));
+            }
         }
+    } else {
+        String::new()
     };
+
+    let model_business = resolve_model_for_task(&settings, "business_moat", &discovered_fallback);
+    let model_financial =
+        resolve_model_for_task(&settings, "financial_valuation", &discovered_fallback);
+    let model_risk = resolve_model_for_task(&settings, "risk_bear", &discovered_fallback);
+    let model_news = resolve_model_for_task(&settings, "news_catalyst", &discovered_fallback);
+    let model_chief = resolve_model_for_task(&settings, "chief_editor", &discovered_fallback);
 
     // -------------------------------------------------------------------------
     // Stage 1: Data & Filings Gatherer (deterministic)
@@ -224,6 +309,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
             recent_articles.len(),
             new_news_count
         ),
+        None,
     );
     state.publish_job_update(&job).await;
 
@@ -236,8 +322,8 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
     // -------------------------------------------------------------------------
     // Stages 2 & 3 in parallel: Business & Moat + Financial & Valuation Analysts
     // -------------------------------------------------------------------------
-    mark_stage_running(&mut job, "business_moat", 22);
-    mark_stage_running(&mut job, "financial_valuation", 22);
+    mark_stage_running(&mut job, "business_moat", 22, Some(&model_business));
+    mark_stage_running(&mut job, "financial_valuation", 22, Some(&model_financial));
     state.publish_job_update(&job).await;
 
     let business_prompt = build_business_moat_prompt(&profile_block, excerpts.as_ref());
@@ -250,20 +336,20 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         state.llm.chat_completion(
             &settings.llm_base_url,
             &settings.llm_api_key,
-            &resolved_model,
+            &model_business,
             BUSINESS_MOAT_SYSTEM,
             &business_prompt,
             0.3,
-            4096,
+            8192,
         ),
         state.llm.chat_completion(
             &settings.llm_base_url,
             &settings.llm_api_key,
-            &resolved_model,
+            &model_financial,
             FINANCIAL_VALUATION_SYSTEM,
             &financial_prompt,
             0.2,
-            4096,
+            8192,
         ),
     );
 
@@ -279,6 +365,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         id: "business_moat".to_string(),
         title: "Business Model, Competitive Moat & Growth Drivers".to_string(),
         agent_name: "Business & Moat Analyst".to_string(),
+        model_used: Some(business_out.model_used.clone()),
         key_points: extract_bullet_takeaways(&business_out.content),
         content_markdown: business_out.content.clone(),
     };
@@ -290,6 +377,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
             "Completed business model & economic moat assessment ({} chars)",
             business_section.content_markdown.len()
         ),
+        Some(&business_out.model_used),
     );
 
     let financial_out = match financial_res {
@@ -304,6 +392,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         id: "financial_valuation".to_string(),
         title: "Quantitative Financial Quality & Valuation Analysis".to_string(),
         agent_name: "Financial & Valuation Analyst".to_string(),
+        model_used: Some(financial_out.model_used.clone()),
         key_points: extract_bullet_takeaways(&financial_out.content),
         content_markdown: financial_out.content.clone(),
     };
@@ -315,14 +404,15 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
             "Completed multi-year ratios, DCF & multiples evaluation ({} chars)",
             financial_section.content_markdown.len()
         ),
+        Some(&financial_out.model_used),
     );
     state.publish_job_update(&job).await;
 
     // -------------------------------------------------------------------------
     // Stages 4 & 5 in parallel: Risk & Bear Case + News & Catalyst Analysts
     // -------------------------------------------------------------------------
-    mark_stage_running(&mut job, "risk_bear", 56);
-    mark_stage_running(&mut job, "news_catalyst", 56);
+    mark_stage_running(&mut job, "risk_bear", 56, Some(&model_risk));
+    mark_stage_running(&mut job, "news_catalyst", 56, Some(&model_news));
     state.publish_job_update(&job).await;
 
     // Only run batch news highlight analysis if there are no analyzed articles yet
@@ -352,20 +442,20 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         state.llm.chat_completion(
             &settings.llm_base_url,
             &settings.llm_api_key,
-            &resolved_model,
+            &model_risk,
             RISK_BEAR_SYSTEM,
             &risk_prompt,
             0.3,
-            4096,
+            8192,
         ),
         state.llm.chat_completion(
             &settings.llm_base_url,
             &settings.llm_api_key,
-            &resolved_model,
+            &model_news,
             NEWS_CATALYST_SYSTEM,
             &news_prompt,
             0.3,
-            4096,
+            8192,
         ),
     );
 
@@ -381,6 +471,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         id: "risk_bear".to_string(),
         title: "Risks, Bear Case & Key Watch Items".to_string(),
         agent_name: "Risk & Bear Case Analyst".to_string(),
+        model_used: Some(risk_out.model_used.clone()),
         key_points: extract_bullet_takeaways(&risk_out.content),
         content_markdown: risk_out.content.clone(),
     };
@@ -392,6 +483,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
             "Completed 10-K risk factor audit & bear case stress test ({} chars)",
             risk_section.content_markdown.len()
         ),
+        Some(&risk_out.model_used),
     );
 
     let news_out = match news_res {
@@ -406,6 +498,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         id: "news_catalyst".to_string(),
         title: "Recent Developments & Near-Term Catalysts".to_string(),
         agent_name: "News & Catalyst Analyst".to_string(),
+        model_used: Some(news_out.model_used.clone()),
         key_points: extract_bullet_takeaways(&news_out.content),
         content_markdown: news_out.content.clone(),
     };
@@ -417,13 +510,14 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
             "Analyzed {} news & 8-K items and near-term catalysts",
             refreshed_articles.len()
         ),
+        Some(&news_out.model_used),
     );
     state.publish_job_update(&job).await;
 
     // -------------------------------------------------------------------------
     // Stage 6: Chief Research Officer (Lead Editor)
     // -------------------------------------------------------------------------
-    mark_stage_running(&mut job, "chief_research_officer", 88);
+    mark_stage_running(&mut job, "chief_research_officer", 88, Some(&model_chief));
     state.publish_job_update(&job).await;
 
     let cro_prompt = build_cro_prompt(
@@ -441,11 +535,11 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         .chat_completion(
             &settings.llm_base_url,
             &settings.llm_api_key,
-            &resolved_model,
+            &model_chief,
             CRO_SYSTEM,
             &cro_prompt,
             0.2,
-            4096,
+            12288,
         )
         .await
     {
@@ -479,9 +573,20 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         id: "investment_verdict".to_string(),
         title: "Investment Verdict & Valuation Synthesis".to_string(),
         agent_name: "Chief Research Officer".to_string(),
+        model_used: Some(cro_out.model_used.clone()),
         content_markdown: cro.verdict_rationale_markdown.clone(),
         key_points: verdict_key_points,
     };
+
+    let report_model_summary = summarize_models_used(
+        &cro_out.model_used,
+        &[
+            &business_out.model_used,
+            &financial_out.model_used,
+            &risk_out.model_used,
+            &news_out.model_used,
+        ],
+    );
 
     let sections = vec![
         business_section,
@@ -494,7 +599,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
     let markdown_report = assemble_markdown_report(
         &ticker,
         &full_data.overview.company_name,
-        &cro_out.model_used,
+        &report_model_summary,
         &cro.verdict,
         &cro.conviction,
         current_price,
@@ -511,7 +616,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
         ticker: ticker.clone(),
         company_name: full_data.overview.company_name.clone(),
         created_at: Utc::now().to_rfc3339(),
-        model_used: cro_out.model_used,
+        model_used: report_model_summary,
         verdict: cro.verdict.clone(),
         conviction: cro.conviction.clone(),
         fair_value_estimate: cro.fair_value_estimate,
@@ -544,6 +649,7 @@ async fn execute_research_pipeline(state: AppState, mut job: ResearchJob) -> Res
                 .map(|v| format!("${v:.2}"))
                 .unwrap_or_else(|| "N/A".to_string())
         ),
+        Some(&cro_out.model_used),
     );
     state.publish_job_update(&job).await;
 
@@ -675,16 +781,17 @@ pub async fn analyze_news_batch(
             }
         }
 
+        let news_model = resolve_model_for_task(&settings, "news_summarizer", "auto");
         match state
             .llm
             .chat_completion(
                 &settings.llm_base_url,
                 &settings.llm_api_key,
-                &settings.llm_model,
+                &news_model,
                 NEWS_ANALYZER_SYSTEM,
                 &prompt,
                 0.2,
-                4096,
+                8192,
             )
             .await
         {
@@ -803,18 +910,32 @@ pub async fn cache_full_bundle(state: &AppState, full: &FullStockData) {
 // Stage State Helpers
 // =============================================================================
 
-fn mark_stage_running(job: &mut ResearchJob, stage_id: &str, progress_pct: i32) {
+fn mark_stage_running(
+    job: &mut ResearchJob,
+    stage_id: &str,
+    progress_pct: i32,
+    model_used: Option<&str>,
+) {
     let now = Utc::now().to_rfc3339();
     job.current_stage = stage_id.to_string();
     job.progress_pct = progress_pct;
     job.updated_at = now.clone();
     if let Some(s) = job.stages.iter_mut().find(|s| s.id == stage_id) {
         s.status = "running".to_string();
+        if let Some(m) = model_used {
+            s.model_used = Some(m.to_string());
+        }
         s.started_at = Some(now);
     }
 }
 
-fn mark_stage_completed(job: &mut ResearchJob, stage_id: &str, progress_pct: i32, summary: String) {
+fn mark_stage_completed(
+    job: &mut ResearchJob,
+    stage_id: &str,
+    progress_pct: i32,
+    summary: String,
+    model_used: Option<&str>,
+) {
     let now = Utc::now().to_rfc3339();
     job.current_stage = stage_id.to_string();
     job.progress_pct = progress_pct;
@@ -822,6 +943,9 @@ fn mark_stage_completed(job: &mut ResearchJob, stage_id: &str, progress_pct: i32
     if let Some(s) = job.stages.iter_mut().find(|s| s.id == stage_id) {
         s.status = "completed".to_string();
         s.summary = Some(summary);
+        if let Some(m) = model_used {
+            s.model_used = Some(m.to_string());
+        }
         s.completed_at = Some(now);
     }
 }
@@ -1234,5 +1358,111 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{taken}...")
     } else {
         taken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::AgentModelConfig;
+
+    fn sample_settings(global_model: &str, agent_models: AgentModelConfig) -> SettingsResponse {
+        SettingsResponse {
+            llm_base_url: "http://192.168.0.69:8888/v1".to_string(),
+            llm_api_key: String::new(),
+            llm_model: global_model.to_string(),
+            sec_user_agent: "BellwetherTest/0.1".to_string(),
+            news_refresh_hours: 24,
+            llm_configured: true,
+            agent_models,
+        }
+    }
+
+    #[test]
+    fn test_resolve_model_for_task_priority() {
+        let cfg = AgentModelConfig {
+            business_moat: "claude-sonnet-4".to_string(),
+            financial_valuation: "auto".to_string(),
+            risk_bear: String::new(),
+            news_catalyst: "gpt-4.1-mini".to_string(),
+            chief_editor: "claude-opus-4".to_string(),
+            news_summarizer: "qwen3-8b".to_string(),
+        };
+
+        // 1. Explicit global default + per-task overrides
+        let settings = sample_settings("DeepSeek-V4.1-Flash-1017", cfg.clone());
+        assert_eq!(
+            resolve_model_for_task(&settings, "business_moat", "fallback-m"),
+            "claude-sonnet-4"
+        );
+        // "auto" on task falls back to global explicit model
+        assert_eq!(
+            resolve_model_for_task(&settings, "financial_valuation", "fallback-m"),
+            "DeepSeek-V4.1-Flash-1017"
+        );
+        // Empty task falls back to global explicit model
+        assert_eq!(
+            resolve_model_for_task(&settings, "risk_bear", "fallback-m"),
+            "DeepSeek-V4.1-Flash-1017"
+        );
+        assert_eq!(
+            resolve_model_for_task(&settings, "chief_editor", "fallback-m"),
+            "claude-opus-4"
+        );
+        assert_eq!(
+            resolve_model_for_task(&settings, "news_summarizer", "fallback-m"),
+            "qwen3-8b"
+        );
+
+        // 2. Global "auto" falls back to discovered_fallback when task override is empty/"auto"
+        let auto_settings = sample_settings("auto", cfg);
+        assert_eq!(
+            resolve_model_for_task(&auto_settings, "risk_bear", "discovered-default"),
+            "discovered-default"
+        );
+        assert_eq!(
+            resolve_model_for_task(&auto_settings, "financial_valuation", "discovered-default"),
+            "discovered-default"
+        );
+        // Explicit task override still wins over global "auto"
+        assert_eq!(
+            resolve_model_for_task(&auto_settings, "news_catalyst", "discovered-default"),
+            "gpt-4.1-mini"
+        );
+    }
+
+    #[test]
+    fn test_summarize_models_used() {
+        // Uniform single model
+        assert_eq!(
+            summarize_models_used(
+                "DeepSeek-V4.1-Flash-1017",
+                &[
+                    "DeepSeek-V4.1-Flash-1017",
+                    "DeepSeek-V4.1-Flash-1017",
+                    "DeepSeek-V4.1-Flash-1017",
+                    "DeepSeek-V4.1-Flash-1017",
+                ]
+            ),
+            "DeepSeek-V4.1-Flash-1017"
+        );
+
+        // One distinct specialist model
+        assert_eq!(
+            summarize_models_used(
+                "claude-opus-4",
+                &["gpt-4.1-mini", "claude-opus-4", "gpt-4.1-mini", "claude-opus-4"]
+            ),
+            "claude-opus-4 (+1 specialist model)"
+        );
+
+        // Multiple distinct specialist models
+        assert_eq!(
+            summarize_models_used(
+                "claude-opus-4",
+                &["claude-sonnet-4", "o3-mini", "claude-sonnet-4", "gpt-4o-mini"]
+            ),
+            "claude-opus-4 (+3 specialist models)"
+        );
     }
 }

@@ -35,8 +35,9 @@ Bellwether combines verified public financial data with a coordinated multi-agen
 - **Daily News Highlights & Portfolio Watchlist**
   - Track **Owned** holdings (with optional shares and average cost) and **Watchlist** tickers.
   - Background scheduler periodically pulls fresh public news and generates concise 1–2 sentence AI highlights, sentiment (`bullish` / `neutral` / `bearish`), materiality (`high` / `medium` / `low`), and daily digests.
-- **Bring Your Own OpenAI-Compatible LLM**
-  - Works out of the box with local **Ollama**, **vLLM**, **llama.cpp**, **LM Studio**, or hosted **OpenAI** / **OpenRouter** endpoints, with automatic `/v1/models` discovery and clean handling of reasoning/thinking models.
+- **Bring Your Own OpenAI-Compatible LLM & Per-Agent Model Routing**
+  - Works out of the box with local **Ollama**, **vLLM**, **llama.cpp**, **LM Studio**, or hosted **OpenAI** / **OpenRouter** endpoints, with live `/v1/models` discovery and clean handling of reasoning/thinking models.
+  - **Per-Task Model Routing**: Assign different models to each specialist agent and summarization task in **Settings** (or via env vars) — e.g., route flagship/reasoning models to the Chief Research Officer and Financial/Moat/Risk analysts, and a fast/economical model to high-volume Daily News summarization.
 
 ---
 
@@ -203,6 +204,21 @@ Bellwether connects to any server implementing the standard OpenAI `/v1/models` 
 
 > **Tip**: Leaving `LLM_MODEL` empty (or `"auto"`) automatically selects the first model returned by `GET {LLM_BASE_URL}/models`.
 
+### Per-Agent / Per-Task Model Routing
+
+When your OpenAI-compatible endpoint serves multiple models (e.g., OpenRouter, OpenAI, LiteLLM, Ollama, or multi-model vLLM gateways), you can route each specialist agent and summarization task to a dedicated model in **Settings → Agent Model Routing** (`/settings`) — populated live from `/v1/models` with an optional custom model ID fallback — or pre-configure defaults via environment variables:
+
+| Task Key | Environment Variable | Agent / Task | Recommended Tier |
+| --- | --- | --- | --- |
+| `business_moat` | `LLM_MODEL_BUSINESS_MOAT` | Business & Moat Analyst (10-K/10-Q qualitative analysis) | Complex Analysis |
+| `financial_valuation` | `LLM_MODEL_FINANCIAL_VALUATION` | Financial & Valuation Analyst (ratios, DCF & financials) | Complex Analysis |
+| `risk_bear` | `LLM_MODEL_RISK_BEAR` | Risk & Bear Case Analyst (adversarial risk analysis) | Complex Analysis |
+| `news_catalyst` | `LLM_MODEL_NEWS_CATALYST` | News & Catalyst Analyst (research report catalysts) | Balanced / Fast |
+| `chief_editor` | `LLM_MODEL_CHIEF_EDITOR` | Chief Research Officer (executive synthesis, verdict & fair value) | Flagship Synthesis |
+| `news_summarizer` | `LLM_MODEL_NEWS_SUMMARIZER` | Daily News & Digest Summarizer (high-volume headline highlights) | Fast / Economical |
+
+Any task left blank inherits the global default `LLM_MODEL`. Research pipeline stages and generated reports record which model ran each specialist stage.
+
 ---
 
 ## Configuration Reference
@@ -214,7 +230,13 @@ Bellwether connects to any server implementing the standard OpenAI `/v1/models` 
 | `STATIC_DIR` | *(unset locally; `/app/static` in Docker)* | Directory containing compiled Svelte static assets (`frontend/dist`). |
 | `LLM_BASE_URL` | `http://localhost:11434/v1` | Base URL for an OpenAI-compatible `/v1` API. |
 | `LLM_API_KEY` | *(empty)* | Optional Bearer API key for the LLM endpoint. |
-| `LLM_MODEL` | *(empty / auto)* | Model ID; auto-discovered from `/v1/models` if unset or `auto`. |
+| `LLM_MODEL` | *(empty / auto)* | Global default model ID; auto-discovered from `/v1/models` if unset or `auto`. |
+| `LLM_MODEL_BUSINESS_MOAT` | *(inherits `LLM_MODEL`)* | Optional model override for the Business & Moat Analyst agent. |
+| `LLM_MODEL_FINANCIAL_VALUATION` | *(inherits `LLM_MODEL`)* | Optional model override for the Financial & Valuation Analyst agent. |
+| `LLM_MODEL_RISK_BEAR` | *(inherits `LLM_MODEL`)* | Optional model override for the Risk & Bear Case Analyst agent. |
+| `LLM_MODEL_NEWS_CATALYST` | *(inherits `LLM_MODEL`)* | Optional model override for the News & Catalyst Analyst agent. |
+| `LLM_MODEL_CHIEF_EDITOR` | *(inherits `LLM_MODEL`)* | Optional model override for the Chief Research Officer (Lead Editor) agent. |
+| `LLM_MODEL_NEWS_SUMMARIZER` | *(inherits `LLM_MODEL`)* | Optional model override for Daily News highlights & digest summarization. |
 | `SEC_USER_AGENT` | `BellwetherResearch/0.1 (research@bellwether.local)` | User-Agent sent to `sec.gov` (see SEC Compliance below). |
 | `NEWS_REFRESH_HOURS` | `24` | Background news refresh interval in hours for watched/owned tickers. |
 | `RUST_LOG` | `info,bellwether_server=info,bellwether_data=info` | Tracing log filter level. |
@@ -226,7 +248,7 @@ Bellwether connects to any server implementing the standard OpenAI `/v1/models` 
 | Method & Endpoint | Description |
 | --- | --- |
 | `GET /api/health` | Service health and version check |
-| `GET/PUT /api/settings`, `POST /api/settings/test-llm` | Read/update runtime settings & test LLM connectivity/model discovery |
+| `GET/PUT /api/settings`, `POST /api/settings/models`, `POST /api/settings/test-llm` | Read/update settings (including `agent_models`), discover `/v1/models`, and test LLM connectivity |
 | `GET/POST /api/watchlist`, `PATCH/DELETE /api/watchlist/:ticker` | Manage owned holdings and watchlist items |
 | `GET /api/stocks/search?q=...` | Search US public companies by ticker or name (SEC EDGAR directory) |
 | `GET /api/stocks/:ticker/overview`, `POST .../refresh` | Company profile, quote, price history, and SEC filings list |

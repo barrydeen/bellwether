@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::models::TestLlmResponse;
+use crate::models::{DiscoverModelsResponse, TestLlmResponse};
 
 #[derive(Clone)]
 pub struct LlmClient {
@@ -215,6 +215,33 @@ impl LlmClient {
         })
     }
 
+    pub async fn discover_models(&self, base_url: &str, api_key: &str) -> DiscoverModelsResponse {
+        let start = Instant::now();
+        if base_url.trim().is_empty() {
+            return DiscoverModelsResponse {
+                ok: false,
+                models: vec![],
+                latency_ms: 0,
+                error: Some("LLM base URL is not configured".to_string()),
+            };
+        }
+
+        match self.list_models(base_url, api_key).await {
+            Ok(models) => DiscoverModelsResponse {
+                ok: true,
+                models,
+                latency_ms: start.elapsed().as_millis() as u64,
+                error: None,
+            },
+            Err(err) => DiscoverModelsResponse {
+                ok: false,
+                models: vec![],
+                latency_ms: start.elapsed().as_millis() as u64,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
     pub async fn test_connection(
         &self,
         base_url: &str,
@@ -367,10 +394,129 @@ pub fn extract_json_value(raw: &str) -> Result<Value> {
         }
     }
 
+    // 4. Attempt to repair truncated JSON (e.g. if a reasoning model hit max_tokens mid-string)
+    if let Some(v) = repair_truncated_json(&cleaned) {
+        return Ok(v);
+    }
+
     Err(anyhow!(
         "Could not parse JSON from LLM output: {}",
         truncate(&cleaned, 240)
     ))
+}
+
+/// Attempts to repair a JSON object/array truncated mid-generation (e.g., unterminated string
+/// or missing closing braces/brackets) and returns a parsed `serde_json::Value` if recoverable.
+pub fn repair_truncated_json(input: &str) -> Option<Value> {
+    let start_obj = input.find('{');
+    let start_arr = input.find('[');
+    let start = match (start_obj, start_arr) {
+        (Some(o), Some(a)) => o.min(a),
+        (Some(o), None) => o,
+        (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+
+    let mut slice = input[start..].trim();
+    if let Some(stripped) = slice.strip_suffix("```") {
+        slice = stripped.trim_end();
+    }
+
+    // Try closing directly first; if that fails (e.g. truncated mid-key or mid-token),
+    // iteratively trim back to the last comma outside strings and re-close.
+    if let Some(v) = try_close_json_fragment(slice) {
+        return Some(v);
+    }
+
+    let mut candidate = slice;
+    while let Some(pos) = candidate.rfind(',') {
+        candidate = candidate[..pos].trim_end();
+        if candidate.is_empty() {
+            break;
+        }
+        if let Some(v) = try_close_json_fragment(candidate) {
+            return Some(v);
+        }
+    }
+
+    None
+}
+
+fn try_close_json_fragment(fragment: &str) -> Option<Value> {
+    let mut out = String::with_capacity(fragment.len() + 32);
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ch in fragment.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    out.push(ch);
+                    escaped = true;
+                }
+                '"' => {
+                    out.push(ch);
+                    in_string = false;
+                }
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c => out.push(c),
+            }
+        } else {
+            match ch {
+                '"' => {
+                    in_string = true;
+                    out.push(ch);
+                }
+                '{' => {
+                    stack.push('}');
+                    out.push(ch);
+                }
+                '[' => {
+                    stack.push(']');
+                    out.push(ch);
+                }
+                '}' | ']' => {
+                    if stack.last() == Some(&ch) {
+                        stack.pop();
+                        out.push(ch);
+                        if stack.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+    }
+
+    if in_string {
+        if escaped {
+            out.pop();
+        }
+        out.push('"');
+    }
+
+    let trimmed = out.trim_end().trim_end_matches(',').trim_end();
+    let mut closed = trimmed.to_string();
+    if closed.ends_with(':') {
+        closed.push_str(" null");
+    }
+
+    while let Some(delim) = stack.pop() {
+        let t = closed.trim_end().trim_end_matches(',').trim_end().to_string();
+        closed = t;
+        closed.push(delim);
+    }
+
+    serde_json::from_str::<Value>(&closed).ok()
 }
 
 fn extract_fenced_block(s: &str) -> Option<&str> {

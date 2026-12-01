@@ -19,6 +19,8 @@
   --accent-amber-soft: rgba(217, 119, 6, 0.12);
   --accent-crimson: #dc2626;
   --accent-crimson-soft: rgba(220, 38, 38, 0.12);
+  --accent-violet: #7c3aed;
+  --accent-violet-soft: rgba(124, 58, 237, 0.12);
   --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 
@@ -41,6 +43,8 @@ html.dark {
   --accent-amber-soft: rgba(245, 158, 11, 0.14);
   --accent-crimson: #ef4444;
   --accent-crimson-soft: rgba(239, 68, 68, 0.14);
+  --accent-violet: #a78bfa;
+  --accent-violet-soft: rgba(167, 139, 250, 0.16);
   --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
